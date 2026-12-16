@@ -1,0 +1,1740 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pillow>=10"]
+# ///
+"""udha-video — the edit tools a Claude session drives to cut a video by chat.
+
+A project is a folder: source video + transcript.json (word timings) +
+edit.json (the edit, in SOURCE seconds) + history/ (undo) + out/ (renders).
+Every mutation snapshots edit.json first, so `undo` always works. Nothing
+here is interactive: a Claude agent calls these, looks at frames, renders a
+preview, looks again.
+
+All times on the command line are SOURCE seconds unless a flag says otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FONT_DIRS = [HERE.parent / "Udha.AIDesktop" / "Resources" / "Fonts"]
+def _stt_url() -> str:
+    """UDHA_STT_URL, else Udha's own meetings.sttBaseURL, else a local server."""
+    if os.environ.get("UDHA_STT_URL"):
+        return os.environ["UDHA_STT_URL"]
+    try:
+        cfg = Path.home() / "Library/Application Support/Udha.AI/config.json"
+        url = json.loads(cfg.read_text()).get("meetings", {}).get("sttBaseURL", "")
+        if url and "elevenlabs" not in url:
+            return url.rstrip("/")
+    except Exception:
+        pass
+    return "http://localhost:8770"
+
+
+STT_URL = _stt_url()
+FILLERS = {"um", "uh", "uhm", "umm", "erm", "er", "ah", "hmm", "mm", "eh"}
+
+# ───────────────────────────── helpers ─────────────────────────────
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd: list[str], quiet: bool = True) -> subprocess.CompletedProcess:
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        tail = "\n".join(p.stderr.strip().splitlines()[-15:])
+        die(f"{cmd[0]} failed:\n{tail}")
+    return p
+
+
+def fmt(t: float) -> str:
+    m, s = divmod(max(t, 0.0), 60)
+    return f"{int(m)}:{s:05.2f}"
+
+
+def parse_t(s: str) -> float:
+    """Accept 12.5, 1:02.5, 0:01:02."""
+    parts = [float(x) for x in str(s).split(":")]
+    t = 0.0
+    for p in parts:
+        t = t * 60 + p
+    return t
+
+
+def even(x: float) -> int:
+    return max(2, int(round(x / 2)) * 2)
+
+
+class Project:
+    def __init__(self, root: Path):
+        self.root = root
+        self.edit_path = root / "edit.json"
+        if not self.edit_path.exists():
+            die(f"no edit.json in {root} — run `udha-video init <video>` first")
+        self.edit = json.loads(self.edit_path.read_text())
+        tp = root / "transcript.json"
+        self.words = []
+        if tp.exists():
+            self.words = [w for w in json.loads(tp.read_text()).get("words", []) if w.get("type", "word") == "word"]
+
+    @property
+    def source(self) -> Path:
+        return self.root / self.edit["source"]
+
+    @property
+    def sources(self) -> dict:
+        return sources_of(self.edit)
+
+    def source_path(self, name: str) -> Path:
+        srcs = self.sources
+        if name not in srcs:
+            die(f"no source {name!r} — have: {', '.join(srcs)}")
+        return self.root / srcs[name]["file"]
+
+    def save(self, label: str) -> None:
+        hist = self.root / "history"
+        hist.mkdir(exist_ok=True)
+        n = len(list(hist.glob("*.json"))) + 1
+        old = self.edit_path.read_text()
+        slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:40]
+        (hist / f"{n:04d}-{slug}.json").write_text(old)
+        self.edit["keep"] = merge(self.edit["keep"])
+        self.edit_path.write_text(json.dumps(self.edit, indent=2))
+
+    # take time → output time. A segment is (clip, s, e): clip None = the main take.
+    def offsets(self):
+        off, out = 0.0, []
+        for c, s, e in timeline(self.edit):
+            out.append((c, s, e, off))
+            off += e - s
+        return out, off
+
+    def to_out(self, t: float, clip=None):
+        for c, s, e, off in self.offsets()[0]:
+            if c == clip and s <= t <= e:
+                return off + (t - s)
+        return None
+
+    def span_out(self, a: float, b: float, clip=None):
+        res = []
+        for c, s, e, off in self.offsets()[0]:
+            if c != clip:
+                continue
+            lo, hi = max(a, s), min(b, e)
+            if hi > lo:
+                res.append((off + lo - s, off + hi - s))
+        return res
+
+    def clip(self, cid: str) -> dict:
+        clips = self.edit.get("clips") or {}
+        if cid not in clips:
+            die(f"no clip {cid!r} — have: {', '.join(clips) or 'none'} (udha-video clips)")
+        return clips[cid]
+
+    def words_of(self, clip=None):
+        if clip is None:
+            return self.words
+        tp = self.root / self.clip(clip).get("transcript", "")
+        if not tp.is_file():
+            return []
+        return [w for w in json.loads(tp.read_text()).get("words", []) if w.get("type", "word") == "word"]
+
+    def srcs_of(self, clip=None) -> dict:
+        return self.sources if clip is None else self.clip(clip)["sources"]
+
+    def src_path(self, clip, name) -> Path:
+        srcs = self.srcs_of(clip)
+        if name not in srcs:
+            die(f"{clip or 'main take'} has no source {name!r} — have: {', '.join(srcs)}")
+        return self.root / srcs[name]["file"]
+
+    def next_id(self, kind: str) -> str:
+        items = self.edit.get(kind, [])
+        n = 1 + max([int(i["id"][1:]) for i in items] or [0])
+        return f"{kind[0]}{n}"
+
+
+ABOUT = {
+    "main": "the video as Udha rendered it (screen + camera bubble + both audio tracks, already composited)",
+    "screen": "the raw screen capture, full resolution; its audio is the computer's sound",
+    "camera": "the raw camera; its audio is the microphone (your voice)",
+}
+
+
+def sources_of(e: dict) -> dict:
+    """Every video this project can draw from, keyed by name. Older projects only had `source`."""
+    srcs = dict(e.get("sources") or {})
+    if "main" not in srcs:
+        srcs = {"main": {"file": e["source"], "offset": 0.0, "width": e["width"], "height": e["height"],
+                         "fps": e["fps"], "duration": e["duration"], "has_audio": e["has_audio"],
+                         "about": ABOUT["main"]}, **srcs}
+    return srcs
+
+
+DEFAULT_LAYOUT = {"mode": "full", "src": "main"}
+
+
+def clip_default_layout(c: dict) -> dict:
+    s = c["sources"]
+    if "screen" in s and "camera" in s:
+        return {"mode": "pip", "src": "screen", "over": "camera", "corner": "br", "size": 0.3, "shape": "circle"}
+    return {"mode": "full", "src": "camera" if "camera" in s else next(iter(s))}
+
+
+def layout_at(e: dict, t: float, clip=None) -> dict:
+    lay = next((l for l in e.get("layouts", []) if l.get("clip") == clip and l["start"] <= t < l["end"]), None)
+    if lay:
+        return lay
+    if clip is None:
+        return e.get("layout") or DEFAULT_LAYOUT
+    c = e["clips"][clip]
+    return c.get("layout") or clip_default_layout(c)
+
+
+def timeline(e: dict):
+    """The output in order: [(clip, start, end)], clip None = the main take's kept ranges.
+    Each insert lands at its `at` (main-take seconds), splitting a kept range if it falls inside one."""
+    ins = sorted(e.get("inserts") or [], key=lambda i: (i["at"], int(i["id"][1:])))
+    keep = [list(r) for r in e["keep"]]
+    for i in ins:
+        for k, (s, en) in enumerate(keep):
+            if s < i["at"] < en:
+                keep[k:k + 1] = [[s, i["at"]], [i["at"], en]]
+                break
+    out, j = [], 0
+    for s, en in keep:
+        while j < len(ins) and ins[j]["at"] <= s + 1e-6:
+            out.append((ins[j]["clip"], ins[j]["start"], ins[j]["end"]))
+            j += 1
+        out.append((None, s, en))
+    for i in ins[j:]:
+        out.append((i["clip"], i["start"], i["end"]))
+    return [x for x in out if x[2] - x[1] > 0.01]
+
+
+def describe_layout(l: dict) -> str:
+    m = l["mode"]
+    fit = " fit" if l.get("fit") else ""
+    if m == "full":
+        return f"full {l['src']}{fit}"
+    if m == "pip":
+        return f"pip {l['src']} + {l['over']} ({l.get('shape', 'circle')}, {l.get('corner', 'br')}, size {l.get('size', 0.3)}){fit}"
+    return f"split {l['src']} | {l['over']} (ratio {l.get('ratio', 0.5)}){fit}"
+
+
+def merge(ranges):
+    rs = sorted([list(r) for r in ranges if r[1] - r[0] > 0.01])
+    out = []
+    for s, e in rs:
+        if out and s <= out[-1][1] + 1e-3:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([round(s, 3), round(e, 3)])
+    return out
+
+
+def subtract(ranges, a, b):
+    out = []
+    for s, e in ranges:
+        if b <= s or a >= e:
+            out.append([s, e])
+            continue
+        if a > s:
+            out.append([s, a])
+        if b < e:
+            out.append([b, e])
+    return merge(out)
+
+
+def probe(path: Path) -> dict:
+    p = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)])
+    d = json.loads(p.stdout)
+    v = next((s for s in d["streams"] if s["codec_type"] == "video"), None)
+    if not v:
+        die("no video stream")
+    num, den = (v.get("avg_frame_rate") or v.get("r_frame_rate") or "30/1").split("/")
+    fps = float(num) / float(den or 1) if float(den or 1) else 30.0
+    w, h = int(v["width"]), int(v["height"])
+    rot = 0
+    for sd in v.get("side_data_list", []) or []:
+        rot = int(sd.get("rotation", 0) or 0)
+    if abs(rot) in (90, 270):
+        w, h = h, w
+    return {"duration": float(d["format"]["duration"]), "width": w, "height": h, "fps": round(fps, 3) or 30.0,
+            "has_audio": any(s["codec_type"] == "audio" for s in d["streams"]),
+            # ffmpeg shifts every stream back by this on input; adding it back puts the
+            # file on the recording's shared clock (t=0 = the screen's first frame).
+            "start": round(float(d["format"].get("start_time", 0) or 0), 4)}
+
+
+def transcribe(video: Path, dest: Path) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        wav = Path(td) / "a.wav"
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+        boundary = "----udhavideo" + str(int(time.time() * 1000))
+        body = bytearray()
+        for k, v in (("model_id", "scribe_v1"),):
+            body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+                 f"Content-Type: audio/wav\r\n\r\n").encode()
+        body += wav.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(STT_URL.rstrip("/") + "/v1/speech-to-text", data=bytes(body),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                dest.write_text(r.read().decode())
+        except Exception as e:  # noqa: BLE001
+            die(f"transcription at {STT_URL} failed ({e}). Is the Whisper server up? Set UDHA_STT_URL to override.")
+
+
+# ───────────────────────────── fonts + drawing ─────────────────────────────
+
+
+def font(weight: str, size: int):
+    from PIL import ImageFont
+    names = {"heavy": ["Archivo-800.ttf", "Archivo-700.ttf"], "bold": ["Archivo-700.ttf"], "regular": ["Archivo-500.ttf"]}[weight]
+    for d in FONT_DIRS:
+        for n in names:
+            if (d / n).exists():
+                return ImageFont.truetype(str(d / n), size)
+    for p in ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]:
+        if Path(p).exists():
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default(size)
+
+
+def hexcolor(s: str, alpha: int = 255):
+    s = s.lstrip("#")
+    named = {"white": "ffffff", "yellow": "ffd60a", "black": "000000", "red": "ff3b30", "green": "34c759", "blue": "0a84ff"}
+    s = named.get(s, s)
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), alpha)
+
+
+def wrap(draw, words, fnt, maxw):
+    lines, cur = [], []
+    for i, w in enumerate(words):
+        trial = " ".join(x for _, x in cur + [(i, w)])
+        if cur and draw.textlength(trial, font=fnt) > maxw:
+            lines.append(cur)
+            cur = [(i, w)]
+        else:
+            cur.append((i, w))
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def draw_words(img, words, hi, cx, cy, size, *, color="white", hicolor="yellow", weight="heavy",
+               maxw=None, box=None, stroke=True):
+    """Centered multi-line text at (cx, cy) with word `hi` in hicolor."""
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(img)
+    fnt = font(weight, size)
+    maxw = maxw or img.width * 0.86
+    lines = wrap(d, words, fnt, maxw)
+    lh = int(size * 1.15)
+    total_h = lh * len(lines)
+    y = cy - total_h / 2
+    sw = max(2, size // 12) if stroke else 0
+    if box:
+        widest = max(d.textlength(" ".join(w for _, w in ln), font=fnt) for ln in lines)
+        pad = size * 0.35
+        d.rounded_rectangle([cx - widest / 2 - pad, y - pad * 0.6, cx + widest / 2 + pad, y + total_h + pad * 0.4],
+                            radius=int(size * 0.3), fill=hexcolor(box, 190))
+    space = d.textlength(" ", font=fnt)
+    for ln in lines:
+        lw = d.textlength(" ".join(w for _, w in ln), font=fnt)
+        x = cx - lw / 2
+        for i, w in ln:
+            col = hexcolor(hicolor if i == hi else color)
+            d.text((x, y), w, font=fnt, fill=col, stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+            x += d.textlength(w, font=fnt) + space
+        y += lh
+
+
+def draw_text_item(img, item):
+    W, H = img.size
+    base = min(W, H)
+    style = item.get("style", "title")
+    pos = item.get("pos", "center")
+    scale = float(item.get("size", 1.0))
+    ys = {"top": 0.14, "center": 0.45, "bottom": 0.80}
+    words = item["text"].split()
+    if style == "pop":
+        draw_words(img, [w.upper() for w in words], -1, W / 2, H * ys.get(pos, 0.45), int(base * 0.11 * scale),
+                   color=item.get("color", "yellow"))
+    elif style == "lower":
+        draw_words(img, words, -1, W * 0.5, H * 0.84, int(base * 0.055 * scale), weight="bold",
+                   color=item.get("color", "white"), box="111111", stroke=False, maxw=W * 0.8)
+    else:  # title
+        draw_words(img, words, -1, W / 2, H * ys.get(pos, 0.45), int(base * 0.085 * scale),
+                   color=item.get("color", "white"), box=item.get("box") or None, stroke=not item.get("box"))
+
+
+# ───────────────────────────── commands ─────────────────────────────
+
+
+AGENT_MD = (HERE / "AGENT.md")
+
+
+def cmd_init(a):
+    video = Path(a.video).expanduser().resolve()
+    if not video.exists():
+        die(f"{video} not found")
+    root = Path(a.dir).expanduser().resolve() if a.dir else video.parent / f"{video.stem}-edit"
+    root.mkdir(parents=True, exist_ok=True)
+    src = root / f"source{video.suffix.lower()}"
+    if not src.exists():
+        try:
+            os.link(video, src)
+        except OSError:
+            shutil.copy2(video, src)
+    info = probe(src)
+    if not (root / "transcript.json").exists() and info["has_audio"] and not a.no_transcribe:
+        print(f"transcribing via {STT_URL} …", flush=True)
+        transcribe(src, root / "transcript.json")
+    clock = {k: v for k, v in info.items() if k != "start"}
+    edit = {"version": 1, "source": src.name, **clock, "keep": [[0.0, round(info["duration"], 3)]],
+            "zooms": [], "texts": [], "captions": {"enabled": False, "style": "pop", "words": 3, "pos": "bottom"},
+            "aspect": "source", "focus_x": 0.5, "focus_y": 0.4, "music": None}
+    ep = root / "edit.json"
+    if ep.exists():
+        edit = json.loads(ep.read_text())
+    # The other recordings of the same take (raw screen, raw camera): linked in, so the
+    # editor can pick which to show and how to lay them out. Re-running init adds any
+    # that are missing to an existing project without touching the edit.
+    srcs = sources_of(edit)
+    added = []
+    for spec in a.source or []:
+        name, _, path = spec.partition("=")
+        f = Path(path).expanduser().resolve()
+        if not name or not f.exists():
+            continue
+        if name in srcs and (root / srcs[name]["file"]).exists():
+            continue
+        sdir = root / "sources"
+        sdir.mkdir(exist_ok=True)
+        dest = sdir / f"{name}{f.suffix.lower()}"
+        if not dest.exists():
+            try:
+                os.link(f, dest)
+            except OSError:
+                shutil.copy2(f, dest)
+        si = probe(dest)
+        srcs[name] = {"file": str(dest.relative_to(root)), "offset": si["start"], "width": si["width"],
+                      "height": si["height"], "fps": si["fps"], "duration": round(si["duration"], 3),
+                      "has_audio": si["has_audio"], "about": ABOUT.get(name, "another recording of this take")}
+        added.append(name)
+    edit["sources"] = srcs
+    edit.setdefault("layout", dict(DEFAULT_LAYOUT))
+    edit.setdefault("layouts", [])
+    ep.write_text(json.dumps(edit, indent=2))
+    # Always the current instructions: the tools grow, and an old copy would hide them.
+    if AGENT_MD.exists():
+        shutil.copy(AGENT_MD, root / "CLAUDE.md")
+    for d in ("out", "frames", "history", ".claude"):
+        (root / d).mkdir(exist_ok=True)
+    settings = root / ".claude" / "settings.json"
+    if not settings.exists():
+        # The editor calls these dozens of times a turn; a prompt on each one
+        # would make chat editing unusable. Scoped to this folder's tools only.
+        settings.write_text(json.dumps({"permissions": {"allow": [
+            "Bash(udha-video:*)", f"Read({root}/**)", "Read(./**)"]}}, indent=2))
+    print(f"project: {root}")
+    print(f"source: {info['width']}x{info['height']} @ {info['fps']}fps, {fmt(info['duration'])}")
+    if added:
+        print("added sources: " + ", ".join(added))
+
+
+def cmd_info(a):
+    p = Project(a.root)
+    e = p.edit
+    _, total = p.offsets()
+    print(f"source   {e['source']}  {e['width']}x{e['height']} @{e['fps']}  {fmt(e['duration'])}")
+    kept = sum(b - a_ for a_, b in e["keep"])
+    print(f"output   {fmt(total)}  ({len(e['keep'])} kept ranges, {fmt(e['duration'] - kept)} cut"
+          + (f", {fmt(total - kept)} from clips" if total - kept > 0.01 else "") + ")")
+    print(f"aspect   {e['aspect']}  focus x={e['focus_x']} y={e.get('focus_y', 0.4)}")
+    print(f"sources  {', '.join(p.sources)}   (udha-video sources)")
+    print(f"layout   {describe_layout(e.get('layout') or DEFAULT_LAYOUT)}  (default)")
+    for l in e.get("layouts", []):
+        print(f"layout   {l['id']}  {fmt(l['start'])}–{fmt(l['end'])}  {describe_layout(l)}")
+    print(f"audio    {describe_audio(p)}")
+    c = e["captions"]
+    print(f"captions {'on' if c['enabled'] else 'off'}" + (f"  style={c['style']} words={c['words']} pos={c['pos']}" if c["enabled"] else ""))
+    for z in e["zooms"]:
+        print(f"zoom     {z['id']}  {fmt(z['start'])}–{fmt(z['end'])}  x{z['scale']} at ({z['x']},{z['y']})")
+    for r in e.get("reframes", []):
+        print(f"reframe  {r['id']}  {fmt(r['start'])}–{fmt(r['end'])}  x={r['x']}")
+    for t in e["texts"]:
+        print(f"text     {t['id']}  {fmt(t['start'])}–{fmt(t['end'])}  [{t.get('style','title')}/{t.get('pos','center')}] {t['text']!r}")
+    for g in e.get("graphics") or []:
+        print(f"graphic  {g['id']}  {fmt(g['start'])}–{fmt(g['end'])}  {g['dir']}" + (f"  ({g['clip']})" if g.get("clip") else ""))
+    for cid, c in (e.get("clips") or {}).items():
+        print(f"clip     {cid}  {' + '.join(c['sources'])}  {fmt(c['duration'])}" + (f"  — {c['about']}" if c.get("about") else ""))
+    for i in e.get("inserts") or []:
+        print(f"insert   {i['id']}  {i['clip']} {fmt(i['start'])}–{fmt(i['end'])} at main {fmt(i['at'])}")
+    if e.get("music"):
+        print(f"music    {e['music']['file']} vol={e['music']['volume']}")
+    hist = sorted((p.root / "history").glob("*.json"))
+    print(f"history  {len(hist)} steps" + (f" (last: {hist[-1].stem})" if hist else ""))
+    if a.ranges:
+        for c, s, ee, off in p.offsets()[0]:
+            print(f"  out {fmt(off)}  {c or 'main'} {fmt(s)}–{fmt(ee)}")
+
+
+def cues_from_words(words, per, max_gap=0.6):
+    cues, cur = [], []
+    for w in words:
+        if cur and (len(cur) >= per or w["start"] - cur[-1]["end"] > max_gap or re.search(r"[.?!]$", cur[-1]["text"])):
+            cues.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        cues.append(cur)
+    return cues
+
+
+def cmd_transcript(a):
+    p = Project(a.root)
+    words = p.words_of(a.clip)
+    if not words:
+        die("no transcript")
+    lo = parse_t(a.start) if a.start else 0
+    hi = parse_t(a.end) if a.end else 1e9
+    ws = [w for w in words if w["start"] >= lo and w["end"] <= hi]
+    used = lambda w: p.to_out(w["start"], a.clip) is not None
+    if a.words:
+        for w in ws:
+            print(f"{'  ' if used(w) else '✂ '}{w['start']:7.2f}–{w['end']:7.2f}  {w['text']}")
+        return
+    for cue in cues_from_words(ws, 12, 0.8):
+        text = " ".join(("" if used(w) else "✂") + w["text"] for w in cue)
+        mark = "✂" if not any(used(w) for w in cue) else " "
+        print(f"{mark}[{cue[0]['start']:.2f}–{cue[-1]['end']:.2f}] {text}")
+    print(f"(✂ = not in the video; times are {a.clip + ' clip' if a.clip else 'source'} seconds)")
+
+
+def cmd_fix_word(a):
+    """Correct a mis-heard word everywhere (captions read from the transcript)."""
+    p = Project(a.root)
+    tp = p.root / "transcript.json"
+    d = json.loads(tp.read_text())
+    n = 0
+    pat = re.compile(rf"^(\W*){re.escape(a.old)}(\W*)$", re.I)
+    for w in d.get("words", []):
+        m = pat.match(w.get("text", ""))
+        if m:
+            w["text"] = m.group(1) + a.new + m.group(2)
+            n += 1
+    if not n:
+        die(f"no word {a.old!r} in the transcript")
+    hist = p.root / "history"
+    hist.mkdir(exist_ok=True)
+    tp.write_text(json.dumps(d))
+    print(f"fixed {n}× {a.old!r} → {a.new!r}")
+
+
+def cmd_cut(a):
+    p = Project(a.root)
+    s, e = parse_t(a.start), parse_t(a.end)
+    p.edit["keep"] = subtract(p.edit["keep"], s, e)
+    p.save(f"cut {s:.2f}-{e:.2f}")
+    print(f"cut {fmt(s)}–{fmt(e)} → output {fmt(p.offsets()[1])}")
+
+
+def cmd_restore(a):
+    p = Project(a.root)
+    s, e = parse_t(a.start), parse_t(a.end)
+    p.edit["keep"] = merge(p.edit["keep"] + [[s, min(e, p.edit["duration"])]])
+    p.save(f"restore {s:.2f}-{e:.2f}")
+    print(f"restored {fmt(s)}–{fmt(e)} → output {fmt(p.offsets()[1])}")
+
+
+def cmd_tighten(a):
+    p = Project(a.root)
+    if not p.words:
+        die("no transcript — can't find gaps")
+    keep = p.edit["keep"]
+    gap, pad = a.gap, a.pad
+    removed = 0.0
+    cuts = []
+    ws = p.words
+    if ws[0]["start"] > pad + 0.05:
+        cuts.append((0, ws[0]["start"] - pad))
+    for w0, w1 in zip(ws, ws[1:]):
+        if w1["start"] - w0["end"] > gap:
+            cuts.append((w0["end"] + pad, w1["start"] - pad))
+    if p.edit["duration"] - ws[-1]["end"] > pad + 0.05:
+        cuts.append((ws[-1]["end"] + pad * 3, p.edit["duration"]))
+    nf = 0
+    if a.fillers:
+        for w in ws:
+            if re.sub(r"[^a-z]", "", w["text"].lower()) in FILLERS:
+                cuts.append((w["start"] - 0.02, w["end"] + 0.02))
+                nf += 1
+    before = sum(e - s for s, e in keep)
+    for s, e in cuts:
+        if e - s > 0.05:
+            keep = subtract(keep, s, e)
+    p.edit["keep"] = keep
+    removed = before - sum(e - s for s, e in keep)
+    p.save("tighten")
+    print(f"tightened: {len(cuts) - nf} gaps > {gap}s, {nf} fillers; removed {removed:.1f}s → output {fmt(p.offsets()[1])}")
+
+
+def cmd_zoom(a):
+    p = Project(a.root)
+    z = {"id": p.next_id("zooms"), "start": parse_t(a.start), "end": parse_t(a.end), "scale": a.scale, "x": a.x, "y": a.y}
+    if a.clip:
+        p.clip(a.clip)
+        z["clip"] = a.clip
+    p.edit["zooms"].append(z)
+    p.edit["zooms"].sort(key=lambda z: z["start"])
+    p.save(f"zoom {z['id']}")
+    print(f"added {z['id']}: x{a.scale} {fmt(z['start'])}–{fmt(z['end'])}")
+
+
+def cmd_reframe(a):
+    p = Project(a.root)
+    p.edit.setdefault("reframes", [])
+    r = {"id": p.next_id("reframes"), "start": parse_t(a.start), "end": parse_t(a.end), "x": a.x}
+    if a.y is not None:
+        r["y"] = a.y
+    if a.clip:
+        p.clip(a.clip)
+        r["clip"] = a.clip
+    p.edit["reframes"] = [x for x in p.edit["reframes"] if x.get("clip") != r.get("clip")
+                          or x["end"] <= r["start"] or x["start"] >= r["end"]] + [r]
+    p.edit["reframes"].sort(key=lambda r: r["start"])
+    p.save(f"reframe {r['id']}")
+    print(f"added {r['id']}: crop centred at x={a.x} for {fmt(r['start'])}–{fmt(r['end'])}")
+
+
+def cmd_text(a):
+    p = Project(a.root)
+    t = {"id": p.next_id("texts"), "start": parse_t(a.start), "end": parse_t(a.end), "text": a.text,
+         "style": a.style, "pos": a.pos, "size": a.size}
+    if a.color:
+        t["color"] = a.color
+    if a.box:
+        t["box"] = a.box
+    if a.clip:
+        p.clip(a.clip)
+        t["clip"] = a.clip
+    p.edit["texts"].append(t)
+    p.edit["texts"].sort(key=lambda t: t["start"])
+    p.save(f"text {t['id']}")
+    print(f"added {t['id']}: {a.text!r} {fmt(t['start'])}–{fmt(t['end'])}")
+
+
+def cmd_remove(a):
+    p = Project(a.root)
+    removed = []
+    for kind in ("zooms", "texts", "reframes", "layouts", "inserts", "graphics"):
+        keep = []
+        for it in p.edit.get(kind, []):
+            if a.id == "all" or it["id"] == a.id or (a.id == kind):
+                removed.append(it["id"])
+            else:
+                keep.append(it)
+        p.edit[kind] = keep
+    if not removed:
+        die(f"nothing matches {a.id}")
+    p.save(f"remove {a.id}")
+    print("removed " + ", ".join(removed))
+
+
+def cmd_captions(a):
+    p = Project(a.root)
+    c = p.edit["captions"]
+    c["enabled"] = a.state == "on"
+    if a.style:
+        c["style"] = a.style
+    if a.words:
+        c["words"] = a.words
+    if a.pos:
+        c["pos"] = a.pos
+    if a.color:
+        c["color"] = a.color
+    if a.hicolor:
+        c["hicolor"] = a.hicolor
+    p.save(f"captions {a.state}")
+    print(f"captions {a.state} ({c['style']}, {c['words']} words, {c['pos']})")
+
+
+def cmd_aspect(a):
+    p = Project(a.root)
+    if a.ratio not in ("source", "9:16", "1:1", "4:5", "16:9"):
+        die("aspect must be source | 9:16 | 1:1 | 4:5 | 16:9")
+    p.edit["aspect"] = a.ratio
+    if a.focus_x is not None:
+        p.edit["focus_x"] = a.focus_x
+    if a.focus_y is not None:
+        p.edit["focus_y"] = a.focus_y
+    p.save(f"aspect {a.ratio}")
+    print(f"aspect {a.ratio}, focus x={p.edit['focus_x']}")
+
+
+def cmd_music(a):
+    p = Project(a.root)
+    if a.file == "off":
+        p.edit["music"] = None
+    else:
+        f = Path(a.file).expanduser().resolve()
+        if not f.exists():
+            die(f"{f} not found")
+        p.edit["music"] = {"file": str(f), "volume": a.volume}
+    p.save("music")
+    print("music " + ("off" if a.file == "off" else f"{a.file} @ {a.volume}"))
+
+
+def cmd_sources(a):
+    p = Project(a.root)
+    for name, si in p.sources.items():
+        aud = "audio" if si["has_audio"] else "no audio"
+        off = f", starts {si['offset']:.2f}s in" if si.get("offset") else ""
+        print(f"{name:8} {si['width']}x{si['height']} @{si['fps']}  {fmt(si['duration'])}  {aud}{off}")
+        print(f"         {si.get('about', '')}")
+    print("All sources share one clock: the same T is the same moment in every one of them.")
+
+
+def audio_mix(p: Project, clip=None) -> dict:
+    """{source: volume} actually heard. Default: main's already-mixed track; a clip's mic (camera)."""
+    srcs = p.srcs_of(clip)
+    if clip is None:
+        mix = p.edit.get("audio") or {"main": 1.0}
+    else:
+        c = p.clip(clip)
+        mix = c.get("audio") or ({"camera": 1.0} if srcs.get("camera", {}).get("has_audio")
+                                 else {k: 1.0 for k, v in srcs.items() if v["has_audio"]})
+    return {k: v for k, v in mix.items() if k in srcs and srcs[k]["has_audio"] and v > 0}
+
+
+def describe_audio(p: Project, clip=None) -> str:
+    mix = audio_mix(p, clip)
+    return ", ".join(f"{k} x{v}" for k, v in mix.items()) or "silent"
+
+
+def cmd_layout(a):
+    p = Project(a.root)
+    srcs = p.srcs_of(a.clip)
+    for n in a.srcs:
+        if n not in srcs:
+            die(f"no source {n!r} — have: {', '.join(srcs)}")
+    need = {"full": 1, "pip": 2, "split": 2}[a.mode]
+    if len(a.srcs) != need:
+        die(f"{a.mode} takes {need} source(s)")
+    l = {"mode": a.mode, "src": a.srcs[0]}
+    if need == 2:
+        l["over"] = a.srcs[1]
+    if a.fit:
+        l["fit"] = True
+    if a.mode == "pip":
+        l.update(corner=a.corner, size=a.size, shape=a.shape)
+    if a.mode == "split":
+        l["ratio"] = a.ratio
+    for k in ("x", "y", "over_x", "over_y"):
+        v = getattr(a, k)
+        if v is not None:
+            l[k] = v
+    if a.start is None:
+        if a.clip:
+            p.clip(a.clip)["layout"] = l
+        else:
+            p.edit["layout"] = l
+        p.save(f"layout default {a.mode}")
+        print(f"default layout{' for ' + a.clip if a.clip else ''}: {describe_layout(l)}")
+        return
+    s = parse_t(a.start)
+    e = parse_t(a.end) if a.end else (p.clip(a.clip)["duration"] if a.clip else p.edit["duration"])
+    l = {"id": p.next_id("layouts"), "start": s, "end": e, **l}
+    if a.clip:
+        l["clip"] = a.clip
+    p.edit["layouts"] = [x for x in p.edit.get("layouts", []) if x.get("clip") != a.clip
+                         or x["end"] <= s or x["start"] >= e] + [l]
+    p.edit["layouts"].sort(key=lambda x: x["start"])
+    p.save(f"layout {l['id']}")
+    print(f"added {l['id']}: {describe_layout(l)} for {fmt(s)}–{fmt(e)}")
+
+
+def cmd_audio(a):
+    p = Project(a.root)
+    holder = p.clip(a.clip) if a.clip else p.edit
+    srcs = p.srcs_of(a.clip)
+    if a.mix == ["default"]:
+        holder["audio"] = None
+    else:
+        mix = {}
+        for m in a.mix:
+            name, _, vol = m.partition("=")
+            if name not in srcs:
+                die(f"no source {name!r}")
+            if not srcs[name]["has_audio"]:
+                die(f"{name} has no audio")
+            mix[name] = float(vol) if vol else 1.0
+        holder["audio"] = mix
+    p.save("audio")
+    print(f"audio{' of ' + a.clip if a.clip else ''}: {describe_audio(p, a.clip)}")
+
+
+def link_in(f: Path, dest: Path) -> None:
+    if not dest.exists():
+        try:
+            os.link(f, dest)
+        except OSError:
+            shutil.copy2(f, dest)
+
+
+CLIP_ABOUT = {
+    "camera": "this clip's camera; its audio is the microphone",
+    "screen": "this clip's screen capture; its audio is the computer's sound",
+    "video": "an imported video",
+    "image": "a still photo",
+}
+
+
+def cmd_add_clip(a):
+    """Register new material (recorded later, or imported) as clip cN. Its own clock, its own transcript."""
+    p = Project(a.root)
+    clips = p.edit.setdefault("clips", {})
+    given = [(n, getattr(a, n)) for n in ("camera", "screen", "video", "image") if getattr(a, n)]
+    if not given:
+        die("give --camera/--screen (a recorded clip), --video (any file) or --image (a photo)")
+    cid = f"c{1 + max([int(k[1:]) for k in clips] or [0])}"
+    cdir = p.root / "clips" / cid
+    cdir.mkdir(parents=True, exist_ok=True)
+    srcs = {}
+    for name, path in given:
+        f = Path(path).expanduser().resolve()
+        if not f.exists():
+            die(f"{f} not found")
+        dest = cdir / f"{name}{f.suffix.lower()}"
+        link_in(f, dest)
+        if name == "image":
+            from PIL import Image
+            with Image.open(dest) as im:
+                w, h = im.size
+            srcs[name] = {"file": str(dest.relative_to(p.root)), "offset": 0.0, "width": w, "height": h,
+                          "fps": p.edit["fps"], "duration": a.seconds, "has_audio": False, "still": True,
+                          "about": CLIP_ABOUT[name]}
+            continue
+        si = probe(dest)
+        srcs[name] = {"file": str(dest.relative_to(p.root)), "offset": si["start"], "width": si["width"],
+                      "height": si["height"], "fps": si["fps"], "duration": round(si["duration"], 3),
+                      "has_audio": si["has_audio"], "about": CLIP_ABOUT[name]}
+    # Camera and screen of one recording share a clock; normalise so the earliest starts at 0.
+    base = min(v["offset"] for v in srcs.values())
+    for v in srcs.values():
+        v["offset"] = round(v["offset"] - base, 4)
+    dur = max(v["offset"] + v["duration"] for v in srcs.values())
+    c = {"about": a.about or "", "sources": srcs, "duration": round(dur, 3), "added": time.strftime("%Y-%m-%d %H:%M")}
+    speech = next((n for n in ("camera", "video", "screen") if n in srcs and srcs[n]["has_audio"]), None)
+    if speech and not a.no_transcribe:
+        print(f"transcribing {cid} via {STT_URL} …", flush=True)
+        tp = cdir / "transcript.json"
+        transcribe(p.root / srcs[speech]["file"], tp)
+        d = json.loads(tp.read_text())
+        off = srcs[speech]["offset"]
+        if off:
+            for w in d.get("words", []):
+                w["start"] = round(w["start"] + off, 3)
+                w["end"] = round(w["end"] + off, 3)
+            tp.write_text(json.dumps(d))
+        c["transcript"] = str(tp.relative_to(p.root))
+    clips[cid] = c
+    p.save(f"add clip {cid}")
+    kinds = " + ".join(srcs)
+    print(f"added {cid}: {kinds}, {fmt(dur)}" + (f" — {a.about}" if a.about else ""))
+    words = p.words_of(cid)
+    if words:
+        text = " ".join(w["text"] for w in words)
+        print(f"says: {text[:400]}{'…' if len(text) > 400 else ''}")
+    print(f"not in the video yet — look at it, then `udha-video place {cid} --at …`")
+
+
+def cmd_clips(a):
+    p = Project(a.root)
+    clips = p.edit.get("clips") or {}
+    if not clips:
+        print("no clips yet")
+        return
+    used = {}
+    for i in p.edit.get("inserts") or []:
+        used.setdefault(i["clip"], []).append(i)
+    for cid, c in clips.items():
+        print(f"{cid}  {' + '.join(c['sources'])}  {fmt(c['duration'])}  added {c.get('added', '?')}"
+              + (f"  — {c['about']}" if c.get("about") else ""))
+        ws = p.words_of(cid)
+        if ws:
+            text = " ".join(w["text"] for w in ws)
+            print(f"    says: {text[:300]}{'…' if len(text) > 300 else ''}")
+        print(f"    layout: {describe_layout(layout_at(p.edit, 0, cid))}   audio: {describe_audio(p, cid)}")
+        for i in used.get(cid, []):
+            print(f"    placed {i['id']}: {fmt(i['start'])}–{fmt(i['end'])} of it at main {fmt(i['at'])}")
+        if cid not in used:
+            print("    not placed")
+
+
+def cmd_place(a):
+    """Put (part of) a clip into the video at a main-take time."""
+    p = Project(a.root)
+    c = p.clip(a.clip)
+    s = parse_t(a.start) if a.start else 0.0
+    en = min(parse_t(a.end), c["duration"]) if a.end else c["duration"]
+    if en - s <= 0.05:
+        die("that's an empty stretch of the clip")
+    if a.replace:
+        rs, re_ = parse_t(a.replace[0]), parse_t(a.replace[1])
+        p.edit["keep"] = subtract(p.edit["keep"], rs, re_)
+        at = rs
+    elif a.at in ("start", None):
+        at = 0.0 if a.at == "start" else die("give --at TIME|start|end, or --replace START END")
+    elif a.at == "end":
+        at = p.edit["duration"]
+    else:
+        at = parse_t(a.at)
+    ins = {"id": p.next_id("inserts"), "clip": a.clip, "start": round(s, 3), "end": round(en, 3), "at": round(at, 3)}
+    p.edit.setdefault("inserts", []).append(ins)
+    p.save(f"place {ins['id']}")
+    off = next((o for c_, s_, e_, o in p.offsets()[0] if c_ == a.clip and abs(s_ - s) < 0.02), None)
+    print(f"placed {ins['id']}: {a.clip} {fmt(s)}–{fmt(en)}" + (f", replacing main {fmt(rs)}–{fmt(re_)}" if a.replace else "")
+          + (f" → plays at output {fmt(off)}" if off is not None else "") + f"; output {fmt(p.offsets()[1])}")
+
+
+def cmd_photos(a):
+    p = Project(a.root)
+    d = p.root / "photos"
+    fs = sorted(x for x in d.glob("*") if x.suffix.lower() in (".jpg", ".jpeg", ".png", ".heic")) if d.exists() else []
+    if not fs:
+        print("no photos yet (the Take shot button in Udha puts them in photos/)")
+    for x in fs:
+        print(x.relative_to(p.root))
+
+
+def cmd_undo(a):
+    p = Project(a.root)
+    hist = sorted((p.root / "history").glob("*.json"))
+    if not hist:
+        die("nothing to undo")
+    last = hist[-1]
+    p.edit_path.write_text(last.read_text())
+    last.unlink()
+    print(f"undid {last.stem.split('-', 1)[1]}")
+
+
+def cmd_history(a):
+    p = Project(a.root)
+    for h in sorted((p.root / "history").glob("*.json")):
+        print(h.stem)
+
+
+# ───────────────────────────── render ─────────────────────────────
+
+
+def out_size(e, preview):
+    W, H = e["width"], e["height"]
+    asp = e["aspect"]
+    if asp == "source":
+        ow, oh = W, H
+    else:
+        a, b = (int(x) for x in asp.split(":"))
+        long = 1920 if max(W, H) >= 1080 or asp != "16:9" else 1280
+        ow, oh = (long * a // b, long) if b > a else (long, long * b // a) if a > b else (1080, 1080)
+        if asp == "4:5":
+            ow, oh = 1080, 1350
+    if preview:
+        f = min(1.0, 854 / max(ow, oh))
+        ow, oh = ow * f, oh * f
+    return even(ow), even(oh)
+
+
+def region(sw, sh, ratio, fx, fy):
+    """The largest `ratio` rectangle inside a sw×sh frame, centred on (fx, fy) as far as it can be."""
+    if sw / sh > ratio:
+        cw, ch = sh * ratio, sh
+    else:
+        cw, ch = sw, sw / ratio
+    cx = min(max(fx * sw - cw / 2, 0), sw - cw)
+    cy = min(max(fy * sh - ch / 2, 0), sh - ch)
+    return cx, cy, cw, ch
+
+
+def slot(sw, sh, ow, oh, *, fx=0.5, fy=0.5, zoom=None, fit=False):
+    """Filters that turn one sw×sh source into an ow×oh picture: crop to fill (or fit with bars), zoom."""
+    ratio = sw / sh if fit else ow / oh
+    bx, by, bw, bh = region(sw, sh, ratio, fx, fy)
+    if zoom:
+        zw, zh = bw / zoom["scale"], bh / zoom["scale"]
+        bx = min(max(bx + zoom["x"] * bw - zw / 2, bx), bx + bw - zw)
+        by = min(max(by + zoom["y"] * bh - zh / 2, by), by + bh - zh)
+        bw, bh = zw, zh
+    w, h = even(min(bw, sw)), even(min(bh, sh))
+    x, y = int(min(max(bx, 0), sw - w)), int(min(max(by, 0), sh - h))
+    chain = f"crop={w}:{h}:{x}:{y},"
+    if fit:
+        chain += (f"scale={ow}:{oh}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                  f"pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2:color=0x111111")
+    else:
+        chain += f"scale={ow}:{oh}:flags=lanczos"
+    return chain + ",setsar=1"
+
+
+def pieces(e):
+    """Output in order, cut wherever a zoom, reframe or layout changes: (clip, start, end, zoom, reframe, layout)."""
+    out = []
+    for clip, s, en in timeline(e):
+        mine = lambda xs: [x for x in xs if x.get("clip") == clip]
+        zs, rfs = mine(e["zooms"]), mine(e.get("reframes", []))
+        pts = {s, en}
+        for z in zs + rfs + mine(e.get("layouts", [])):
+            for t in (z["start"], z["end"]):
+                if s < t < en:
+                    pts.add(t)
+        pts = sorted(pts)
+        for a, b in zip(pts, pts[1:]):
+            if b - a < 0.002:
+                continue
+            mid = (a + b) / 2
+            z = next((z for z in zs if z["start"] <= mid < z["end"]), None)
+            rf = next((r for r in rfs if r["start"] <= mid < r["end"]), None)
+            out.append((clip, a, b, z, rf, layout_at(e, mid, clip)))
+    return out
+
+
+def build_graphics(p: Project, size, gdir: Path, total: float):
+    """One transparent PNG per stretch of time where the on-screen graphics are constant."""
+    from PIL import Image
+    e = p.edit
+    W, H = size
+    elements = []  # (start, end, key, drawfn)
+    for t in e["texts"]:
+        for a, b in p.span_out(t["start"], t["end"], t.get("clip")):
+            elements.append((a, b, ("t", t["id"]), lambda img, t=t: draw_text_item(img, t)))
+    lg = e.get("logo")
+    if lg:  # a corner logo, e.g. {"file": "assets/logo.png", "size": 0.11, "corner": "tl", "start": 5.06}
+        def draw_logo(img, lg=lg):
+            from PIL import Image as _I
+            im = _I.open(p.root / lg["file"]).convert("RGBA")
+            h = int(min(W, H) * float(lg.get("size", 0.11)))
+            im = im.resize((max(1, int(im.width * h / im.height)), h), _I.LANCZOS)
+            if lg.get("opacity", 1) < 1:
+                im.putalpha(im.getchannel("A").point(lambda v: int(v * float(lg["opacity"]))))
+            mg = int(min(W, H) * float(lg.get("margin", 0.035)))
+            cn = lg.get("corner", "tl")
+            x = mg if cn[1] == "l" else W - im.width - mg
+            y = mg if cn[0] == "t" else H - im.height - mg
+            img.alpha_composite(im, (x, y))
+        if "from_out" in lg:  # output seconds, so it spans clips too
+            elements.append((float(lg["from_out"]), total, ("l",), draw_logo))
+        else:
+            for a, b in p.span_out(float(lg.get("start", 0)), float(lg.get("end", e["duration"]))):
+                elements.append((a, b, ("l",), draw_logo))
+    c = e["captions"]
+    takes = [None] + list(e.get("clips") or {})
+    if c["enabled"] and any(p.words_of(k) for k in takes):
+        kept = []
+        for k in takes:
+            for w in p.words_of(k):
+                sp = p.span_out(w["start"], w["end"], k)
+                if sp:
+                    kept.append({**w, "start": sp[0][0], "end": sp[-1][1]})
+        kept.sort(key=lambda w: w["start"])
+        cues = cues_from_words(kept, int(c.get("words", 3)), 0.5)
+        base = min(W, H)
+        size_px = int(base * (0.085 if c["style"] == "pop" else 0.06) * float(c.get("size", 1.0)))
+        ypos = {"bottom": 0.76 if H > W else 0.84, "center": 0.5, "top": 0.16}[c.get("pos", "bottom")]
+        for ci, cue in enumerate(cues):
+            nxt = cues[ci + 1][0]["start"] if ci + 1 < len(cues) else total
+            cue_end = min(cue[-1]["end"] + 0.25, nxt)
+            texts = [w["text"].strip() for w in cue]
+            if c["style"] == "pop":
+                texts = [re.sub(r"[.,]$", "", t).upper() for t in texts]
+                for k, w in enumerate(cue):
+                    a = w["start"] if k else cue[0]["start"]
+                    b = cue[k + 1]["start"] if k + 1 < len(cue) else cue_end
+                    elements.append((a, b, ("c", ci, k), lambda img, tx=texts, k=k: draw_words(
+                        img, tx, k, W / 2, H * ypos, size_px, color=c.get("color", "white"), hicolor=c.get("hicolor", "yellow"))))
+            else:
+                elements.append((cue[0]["start"], cue_end, ("c", ci), lambda img, tx=texts: draw_words(
+                    img, tx, -1, W / 2, H * ypos, size_px, weight="bold", color=c.get("color", "white"))))
+    if not elements:
+        return None
+    pts = sorted({0.0, total} | {x for el in elements for x in (el[0], el[1]) if 0 < x < total})
+    spans = []
+    for a, b in zip(pts, pts[1:]):
+        mid = (a + b) / 2
+        act = [el for el in elements if el[0] <= mid < el[1]]
+        act.sort(key=lambda el: el[2][0] == "c")  # captions on top
+        key = tuple(el[2] for el in act)
+        if spans and spans[-1][2] == key:
+            spans[-1][1] = b
+        else:
+            spans.append([a, b, key, act])
+    gdir.mkdir(parents=True, exist_ok=True)
+    cache = {}
+    lines = []
+    for a, b, key, act in spans:
+        if key not in cache:
+            fn = gdir / f"g{len(cache):04d}.png"
+            img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            for el in act:
+                el[3](img)
+            img.save(fn, compress_level=1)
+            cache[key] = fn
+        lines.append(f"file '{cache[key]}'\nduration {b - a:.4f}")
+    lines.append(f"file '{cache[spans[-1][2]]}'")
+    lst = gdir / "list.txt"
+    lst.write_text("\n".join(lines) + "\n")
+    return lst
+
+
+ROUND = {
+    # alpha masks for the overlaid source; W/H are the overlay's own size
+    "circle": "255*clip(min(W,H)/2-hypot(X+0.5-W/2,Y+0.5-H/2)+0.5,0,1)",
+    "rounded": "255*clip({r}-hypot(max(abs(X+0.5-W/2)-(W/2-{r}),0),max(abs(Y+0.5-H/2)-(H/2-{r}),0))+0.5,0,1)",
+}
+
+
+def cmd_render(a):
+    p = Project(a.root)
+    e = p.edit
+    srcs = p.sources
+    preview = not a.final
+    W, H = out_size(e, preview)
+    _, total = p.offsets()
+    if total <= 0:
+        die("everything is cut")
+    t0 = time.time()
+    ps = pieces(e)
+    fps = e["fps"] or 30
+    # Each take (the main one, every inserted clip) has its own sources and its own clock.
+    takes = list(dict.fromkeys(c for c, *_ in ps))
+    mixes = {c: audio_mix(p, c) for c in takes}
+
+    def key(c, n):
+        return n if c is None else f"{c}_{n}"
+
+    # Every source used is decoded once onto its take's clock as constant-rate frames
+    # (a screen capture only has frames when something changed), then split per piece.
+    uses, info = {}, {}
+    for c, _, _, _, _, L in ps:
+        for n in (L["src"], L.get("over")):
+            if n:
+                if n not in p.srcs_of(c):
+                    die(f"{c or 'main take'}: layout uses {n!r}, which isn't one of its sources")
+                uses[key(c, n)] = uses.get(key(c, n), 0) + 1
+                info[key(c, n)] = (c, n)
+    for c, mx in mixes.items():
+        for n in mx:
+            info[key(c, n)] = (c, n)
+    order = list(dict.fromkeys(list(uses) + [key(c, n) for c, mx in mixes.items() for n in mx]))
+    inputs, idx = [], {}
+    for kk in order:
+        c, n = info[kk]
+        si = p.srcs_of(c)[n]
+        idx[kk] = len(idx)
+        if sys.platform == "darwin" and si["width"] * si["height"] > 2_500_000:
+            inputs += ["-hwaccel", "videotoolbox"]
+        if si.get("still"):
+            inputs += ["-loop", "1", "-framerate", str(fps)]
+        inputs += ["-i", str(p.src_path(c, n))]
+
+    cap = 1920 if preview else 4096  # decode size: enough to zoom 2x into the output
+    dims, f, labels = {}, [], {}
+    for kk, k in uses.items():
+        c, n = info[kk]
+        si = p.srcs_of(c)[n]
+        sf = min(1.0, cap / max(si["width"], si["height"]))
+        sw, sh = even(si["width"] * sf), even(si["height"] * sf)
+        dims[kk] = (sw, sh)
+        outs = [f"{kk}{j}" for j in range(k)]
+        labels[kk] = iter(outs)
+        f.append(f"[{idx[kk]}:v]setpts=PTS+{si.get('offset', 0):.4f}/TB,scale={sw}:{sh}:flags=bicubic,"
+                 f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=10"
+                 + (f",split={k}" if k > 1 else "") + "".join(f"[{o}]" for o in outs))
+
+    short = min(W, H)
+    for i, (clip, s, en, z, rf, L) in enumerate(ps):
+        def take(n, s=s, en=en, clip=clip):
+            return f"[{next(labels[key(clip, n)])}]trim=start={s:.4f}:end={en:.4f},setpts=PTS-STARTPTS,"
+
+        def dim(n, clip=clip):
+            return dims[key(clip, n)]
+        m = L["mode"]
+        fx = rf["x"] if rf else L.get("x", e["focus_x"])
+        fy = rf.get("y", L.get("y", e.get("focus_y", 0.4))) if rf else L.get("y", e.get("focus_y", 0.4))
+        fit = bool(L.get("fit"))
+        if m == "split":
+            r = float(L.get("ratio", 0.5))
+            if W >= H:
+                a_w = even(W * r); sizes = ((a_w, H), (W - a_w, H)); stack = "hstack"
+            else:
+                a_h = even(H * r); sizes = ((W, a_h), (W, H - a_h)); stack = "vstack"
+            (aw, ah), (bw, bh) = sizes
+            f.append(take(L["src"]) + slot(*dim(L["src"]), aw, ah, fx=fx, fy=fy, fit=fit) + f"[sa{i}]")
+            f.append(take(L["over"]) + slot(*dim(L["over"]), bw, bh, fx=L.get("over_x", 0.5),
+                                                   fy=L.get("over_y", 0.4), fit=fit) + f"[sb{i}]")
+            f.append(f"[sa{i}][sb{i}]{stack}=inputs=2,format=yuv420p[v{i}]")
+            continue
+        base = take(L["src"]) + slot(*dim(L["src"]), W, H, fx=fx, fy=fy, zoom=z, fit=fit)
+        if m == "full":
+            f.append(base + f",format=yuv420p[v{i}]")
+            continue
+        # pip: the second source in a corner, cut to a circle / rounded box / plain box
+        shape = L.get("shape", "circle")
+        ov_w, ov_h = dim(L["over"])
+        sz = float(L.get("size", 0.3))
+        if shape == "circle":
+            pw = ph = even(short * sz)
+        else:
+            ph = even(short * sz)
+            pw = even(ph * ov_w / ov_h)
+        mg = even(short * 0.035)
+        corner = L.get("corner", "br")
+        x = mg if corner[1] == "l" else W - pw - mg
+        y = mg if corner[0] == "t" else H - ph - mg
+        over = take(L["over"]) + slot(ov_w, ov_h, pw, ph, fx=L.get("over_x", 0.5), fy=L.get("over_y", 0.45))
+        if shape in ROUND:
+            alpha = ROUND[shape].format(r=max(2, int(min(pw, ph) * 0.14)))
+            over += f",format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{alpha}'"
+        f.append(base + f"[b{i}]")
+        f.append(over + f"[o{i}]")
+        f.append(f"[b{i}][o{i}]overlay={x}:{y}:format=auto,format=yuv420p[v{i}]")
+
+    n = len(ps)
+    alabel = None
+    if any(mixes.values()):
+        # One mixed track per take, split per piece of that take. A take with nothing
+        # audible (a silent clip) contributes silence of its length.
+        for ti, c in enumerate(takes):
+            mine = [i for i, pc in enumerate(ps) if pc[0] == c]
+            mx = mixes[c]
+            if not mx:
+                for i in mine:
+                    f.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{ps[i][2] - ps[i][1]:.4f}[a{i}]")
+                continue
+            heads = []
+            for j, (name, vol) in enumerate(mx.items()):
+                kk = key(c, name)
+                off = p.srcs_of(c)[name].get("offset", 0)
+                f.append(f"[{idx[kk]}:a]asetpts=PTS+{off:.4f}/TB,aresample=async=1:first_pts=0,"
+                         f"aformat=sample_rates=48000:channel_layouts=stereo,volume={vol}[ah{ti}_{j}]")
+                heads.append(f"[ah{ti}_{j}]")
+            pre = "".join(heads) + (f"amix=inputs={len(heads)}:duration=longest:normalize=0," if len(heads) > 1 else "")
+            k = len(mine)
+            f.append(f"{pre}apad,asplit={k}" + "".join(f"[as{i}]" for i in mine) if k > 1 else f"{pre}apad[as{mine[0]}]")
+            for i in mine:
+                s, en = ps[i][1], ps[i][2]
+                fo = max(en - s - 0.012, 0)
+                f.append(f"[as{i}]atrim=start={s:.4f}:end={en:.4f},asetpts=PTS-STARTPTS,"
+                         f"afade=t=in:d=0.012,afade=t=out:st={fo:.4f}:d=0.012[a{i}]")
+        f.append("".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vc][ac]")
+        alabel = "[ac]"
+    else:
+        f.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vc]")
+    vlabel = "[vc]"
+    gdir = p.root / "out" / (".gfx-preview" if preview else ".gfx-final")
+    shutil.rmtree(gdir, ignore_errors=True)
+    lst = build_graphics(p, (W, H), gdir, total)
+    k = len(order)
+    if lst:
+        inputs += ["-f", "concat", "-safe", "0", "-i", str(lst)]
+        f.append(f"[{k}:v]format=rgba,setpts=PTS-STARTPTS[g];[vc][g]overlay=0:0:format=auto,format=yuv420p[vo]")
+        vlabel = "[vo]"
+        k += 1
+    for gi, g in enumerate(e.get("graphics") or []):
+        spans = p.span_out(g["start"], g["end"], g.get("clip"))
+        if not spans:
+            continue
+        a0, a1 = spans[0][0], spans[-1][1]
+        webm = render_graphic(p, g, fps, preview)
+        inputs += ["-c:v", "libvpx-vp9", "-i", str(webm)]  # libvpx keeps the alpha plane
+        f.append(f"[{k}:v]format=rgba,scale={W}:{H},setpts=PTS-STARTPTS+{a0:.4f}/TB[hg{gi}];"
+                 f"{vlabel}[hg{gi}]overlay=0:0:eof_action=pass:enable='between(t,{a0:.4f},{a1:.4f})',"
+                 f"format=yuv420p[vh{gi}]")
+        vlabel = f"[vh{gi}]"
+        k += 1
+    if e.get("music"):
+        inputs += ["-stream_loop", "-1", "-i", e["music"]["file"]]
+        vol = e["music"]["volume"]
+        if alabel:
+            f.append(f"[{k}:a]volume={vol},atrim=0:{total:.3f}[m];[ac][m]amix=inputs=2:duration=first:normalize=0[am]")
+        else:
+            f.append(f"[{k}:a]volume={vol},atrim=0:{total:.3f}[am]")
+        alabel = "[am]"
+    out = p.root / "out" / ("preview.mp4" if preview else (a.output or "final.mp4"))
+    script = p.root / "out" / ".filter.txt"
+    script.write_text(";\n".join(f))
+    cmd = ["ffmpeg", "-y", "-v", "error", *inputs, "-/filter_complex", str(script), "-map", vlabel]
+    if alabel:
+        cmd += ["-map", alabel, "-c:a", "aac", "-b:a", "160k"]
+    if preview:
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "19"]
+    cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", f"{total:.3f}", str(out)]
+    run(cmd)
+    print(f"rendered {out}  {W}x{H}  {fmt(total)}  in {time.time() - t0:.1f}s")
+
+
+# ───────────────────────────── graphics (HyperFrames) ─────────────────────────────
+# Animated overlays written as HTML/CSS/GSAP and rendered by HyperFrames
+# (github.com/heygen-com/hyperframes, Apache-2.0) to a transparent WebM, which
+# render() lays over the cut. Each graphic is its own tiny HyperFrames project:
+# graphics/<name>/index.html. Cuts, layouts and audio stay in ffmpeg.
+
+HF_VERSION = os.environ.get("UDHA_HYPERFRAMES_VERSION", "0.10.12")
+
+GRAPHIC_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width={W}, height={H}" />
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+  /* The background MUST stay transparent: this is laid over the video. */
+  html, body {{ margin: 0; width: {W}px; height: {H}px; overflow: hidden; background: transparent; }}
+  #root {{ position: relative; width: 100%; height: 100%; font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; }}
+  #title {{ position: absolute; left: 6%; bottom: 14%; color: #fff; font-size: {FS}px; font-weight: 800;
+           letter-spacing: -0.02em; text-shadow: 0 4px 24px rgba(0,0,0,.55); }}
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{D}" data-width="{W}" data-height="{H}">
+  <div id="title" class="clip" data-start="0" data-duration="{D}">Title</div>
+</div>
+<script>
+  window.__timelines = window.__timelines || {{}};
+  const tl = gsap.timeline({{ paused: true }});
+  tl.from("#title", {{ y: 40, opacity: 0, duration: 0.45, ease: "power3.out" }}, 0)
+    .to("#title", {{ opacity: 0, duration: 0.3 }}, {D} - 0.3);
+  window.__timelines["main"] = tl;
+</script>
+</body>
+</html>
+"""
+
+
+def _node_ok(node: str) -> bool:
+    try:
+        v = subprocess.run([node, "-v"], capture_output=True, text=True, timeout=10).stdout.strip().lstrip("v")
+        maj, mi = (int(x) for x in v.split(".")[:2])
+        return (maj, mi) >= (22, 19)
+    except Exception:
+        return False
+
+
+def hf_env() -> dict:
+    """An environment whose PATH has a Node new enough for HyperFrames (22.19+), telemetry off."""
+    env = dict(os.environ, HYPERFRAMES_NO_TELEMETRY="1", DO_NOT_TRACK="1", HYPERFRAMES_SKIP_SKILLS="1")
+    cands = [shutil.which("node")]
+    nvm = Path.home() / ".nvm" / "versions" / "node"
+    if nvm.is_dir():
+        def ver(d):
+            try:
+                return tuple(int(x) for x in d.name.lstrip("v").split("."))
+            except ValueError:
+                return (0,)
+        cands += [str(d / "bin" / "node") for d in sorted(nvm.iterdir(), key=ver, reverse=True)]
+    cands += ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
+    for n in cands:
+        if n and Path(n).exists() and _node_ok(n):
+            env["PATH"] = f"{Path(n).parent}:{env.get('PATH', '')}"
+            return env
+    die("HyperFrames needs Node 22.19 or newer (none found on PATH, in ~/.nvm or Homebrew)")
+
+
+def hf(args: list[str], cwd: Path, timeout=900) -> subprocess.CompletedProcess:
+    cmd = ["npx", "-y", f"hyperframes@{HF_VERSION}", *args]
+    r = subprocess.run(cmd, cwd=cwd, env=hf_env(), capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        out = "\n".join(l for l in (r.stdout + r.stderr).splitlines() if "static-dedup" not in l)
+        die(f"hyperframes {args[0]} failed in {cwd}:\n{out[-3000:]}")
+    return r
+
+
+def design_size(e) -> tuple[int, int]:
+    """The size graphics are authored at: the final output, capped at 1920 on the long side."""
+    W, H = out_size(e, False)
+    f = min(1.0, 1920 / max(W, H))
+    return even(W * f), even(H * f)
+
+
+def graphic_dir(p: Project, name: str) -> Path:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        die("graphic names are lowercase letters, digits and dashes (lower-third, intro-title, …)")
+    return p.root / "graphics" / name
+
+
+def graphic_by_ref(p: Project, ref: str) -> Path:
+    """A graphic named by its folder name, its folder path, or its index.html path."""
+    f = Path(ref)
+    if f.name == "index.html":
+        f = f.parent
+    d = (p.root / f) if not f.is_absolute() else f
+    if not (d / "index.html").exists():
+        d = graphic_dir(p, f.name)
+    if not (d / "index.html").exists():
+        have = sorted(x.name for x in (p.root / "graphics").glob("*/") if (x / "index.html").exists()) \
+            if (p.root / "graphics").is_dir() else []
+        die(f"no graphic {ref!r} — have: {', '.join(have) or 'none'} (udha-video graphic new NAME)")
+    return d
+
+
+def cmd_graphic(a):
+    p = Project(a.root)
+    args = a.args
+    if not args:
+        die("usage: graphic new NAME [--seconds N] | graphic S E NAME [--clip c1] | graphic check NAME | graphic look NAME T …")
+    if args[0] == "new":
+        if len(args) != 2:
+            die("usage: graphic new NAME [--seconds N]")
+        d = graphic_dir(p, args[1])
+        if (d / "index.html").exists():
+            die(f"{d.relative_to(p.root)}/index.html exists — edit it instead")
+        W, H = design_size(p.edit)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "index.html").write_text(GRAPHIC_TEMPLATE.format(W=W, H=H, D=f"{a.seconds:g}", FS=int(min(W, H) * 0.07)))
+        print(f"wrote {d.relative_to(p.root)}/index.html  {W}x{H}, {a.seconds:g}s, transparent")
+        print(f"edit it, then: udha-video graphic look {args[1]} 0.5 2   ·   udha-video graphic S E {args[1]}")
+        return
+    if args[0] == "check":
+        d = graphic_by_ref(p, args[1] if len(args) > 1 else "")
+        r = hf(["lint"], d)
+        print((r.stdout + r.stderr).strip() or "lint: ok")
+        return
+    if args[0] == "look":
+        if len(args) < 3:
+            die("usage: graphic look NAME T [T …]   (seconds into the graphic)")
+        d = graphic_by_ref(p, args[1])
+        dest = p.root / "frames" / f"graphic-{d.name}"
+        shutil.rmtree(dest, ignore_errors=True)
+        hf(["snapshot", "--at", ",".join(str(parse_t(t)) for t in args[2:]), "--no-end", "-o", str(dest)], d)
+        for f in sorted(dest.glob("*.png")):
+            print(f.relative_to(p.root))
+        print("(transparent PNGs: the empty parts are where the video shows through)")
+        return
+    if len(args) != 3:
+        die("usage: graphic S E NAME [--clip c1]")
+    d = graphic_by_ref(p, args[2])
+    g = {"id": p.next_id("graphics"), "start": parse_t(args[0]), "end": parse_t(args[1]),
+         "dir": str(d.relative_to(p.root))}
+    if a.clip:
+        p.clip(a.clip)
+        g["clip"] = a.clip
+    if g["end"] <= g["start"]:
+        die("END must be after START")
+    p.edit.setdefault("graphics", []).append(g)
+    p.edit["graphics"].sort(key=lambda g: g["start"])
+    p.save(f"graphic {g['id']}")
+    print(f"added {g['id']}: {g['dir']} {fmt(g['start'])}–{fmt(g['end'])}")
+
+
+def render_graphic(p: Project, g: dict, fps: int, preview: bool) -> Path:
+    """The graphic as a transparent WebM, cached by its folder's contents."""
+    import hashlib
+    d = p.root / g["dir"]
+    if not (d / "index.html").exists():
+        die(f"{g['id']}: {g['dir']}/index.html is gone")
+    fps = round(float(fps))  # HyperFrames takes whole numbers (or exact rationals); the overlay is re-timed anyway
+    h = hashlib.sha1(f"{HF_VERSION}|{fps}|{preview}".encode())
+    for f in sorted(d.rglob("*")):
+        if f.is_file() and ".hyperframes" not in f.parts:
+            h.update(str(f.relative_to(d)).encode())
+            h.update(f.read_bytes())
+    out = p.root / "out" / ".graphics" / f"{d.name}-{h.hexdigest()[:12]}.webm"
+    if not out.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        print(f"rendering graphic {d.name} with HyperFrames …", flush=True)
+        hf(["render", "--format", "webm", "--fps", str(fps), "-q", "draft" if preview else "standard",
+            "-o", str(out), "--quiet"], d)
+    return out
+
+
+# ───────────────────────────── looking ─────────────────────────────
+
+
+def grab(video: Path, t: float, dest: Path, width=640):
+    run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
+         "-vf", f"scale={width}:-2", "-q:v", "4", str(dest)])
+
+
+def cmd_frames(a):
+    p = Project(a.root)
+    fdir = p.root / "frames"
+    fdir.mkdir(exist_ok=True)
+    off = 0.0
+    if a.render:
+        video = p.root / "out" / "preview.mp4"
+        tag = "r"
+    else:
+        src = a.src or ("main" if not a.clip else next(iter(p.srcs_of(a.clip))))
+        video = p.src_path(a.clip, src)
+        off = p.srcs_of(a.clip)[src].get("offset", 0)
+        tag = ("s" if src == "main" else src) if not a.clip else f"{a.clip}-{src}"
+    if a.render and not video.exists():
+        die("no preview yet — run `udha-video render` first")
+    dur = probe(video)["duration"] if a.render else (p.clip(a.clip)["duration"] if a.clip else p.edit["duration"])
+    times = [parse_t(t) for t in a.times]
+    if a.sheet:
+        n = a.sheet
+        times = [dur * (i + 0.5) / n for i in range(n)]
+        cols = min(4, n)
+        tmp = []
+        for i, t in enumerate(times):
+            fn = fdir / f".sheet-{i}.jpg"
+            grab(video, max(t - off, 0), fn, 480)
+            tmp.append((t, fn))
+        from PIL import Image, ImageDraw
+        ims = [Image.open(fn) for _, fn in tmp]
+        w, h = ims[0].size
+        rows = math.ceil(n / cols)
+        sheet = Image.new("RGB", (w * cols, h * rows), "black")
+        d = ImageDraw.Draw(sheet)
+        for i, (im, (t, fn)) in enumerate(zip(ims, tmp)):
+            x, y = (i % cols) * w, (i // cols) * h
+            sheet.paste(im, (x, y))
+            d.rectangle([x, y, x + 70, y + 22], fill="black")
+            d.text((x + 5, y + 4), fmt(t), fill="white", font=font("bold", 15))
+            fn.unlink()
+        dest = fdir / f"sheet-{tag}.jpg"
+        sheet.save(dest, quality=82)
+        print(dest)
+        return
+    if not times:
+        die("give times, or --sheet N")
+    for t in times:
+        dest = fdir / f"{tag}-{t:07.2f}.jpg"
+        grab(video, max(t - off, 0), dest)
+        print(dest)
+
+
+def cmd_silences(a):
+    p = Project(a.root)
+    pr = subprocess.run(["ffmpeg", "-v", "info", "-i", str(p.source), "-af",
+                         f"silencedetect=n={a.db}dB:d={a.min}", "-f", "null", "-"], capture_output=True, text=True)
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", pr.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", pr.stderr)]
+    for s, e in zip(starts, ends):
+        print(f"{s:7.2f}–{e:7.2f}  ({e - s:.2f}s)")
+    print(f"{len(ends)} silences ≥ {a.min}s below {a.db}dB")
+
+
+def cmd_thumbnail(a):
+    from PIL import Image
+    p = Project(a.root)
+    fdir = p.root / "out"
+    tmp = fdir / ".thumb.jpg"
+    if a.photo:
+        ph = (p.root / a.photo) if not Path(a.photo).is_absolute() else Path(a.photo)
+        if not ph.exists():
+            die(f"{ph} not found (udha-video photos)")
+        from PIL import ImageOps
+        ImageOps.exif_transpose(Image.open(ph)).convert("RGB").save(tmp, quality=95)
+    else:
+        if not a.time:
+            die("give a TIME to grab from, or --photo photos/….jpg")
+        video = p.src_path(a.clip, a.src or ("main" if not a.clip else next(iter(p.srcs_of(a.clip)))))
+        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{parse_t(a.time):.3f}", "-i", str(video), "-frames:v", "1", "-q:v", "2", str(tmp)])
+    im = Image.open(tmp).convert("RGBA")
+    tw, th = (1280, 720) if a.ratio == "16:9" else (1080, 1920) if a.ratio == "9:16" else (1080, 1080)
+    r = max(tw / im.width, th / im.height)
+    im = im.resize((int(im.width * r), int(im.height * r)), Image.LANCZOS)
+    x = int(min(max(a.focus * im.width - tw / 2, 0), im.width - tw))
+    y = int(min(max(a.focus_y * im.height - th / 2, 0), im.height - th))
+    im = im.crop((x, y, x + tw, y + th))
+    if a.text:
+        shade = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        from PIL import ImageDraw
+        ImageDraw.Draw(shade).rectangle([0, int(th * 0.55), tw, th], fill=(0, 0, 0, 110))
+        im = Image.alpha_composite(im, shade)
+        words = a.text.upper().split()
+        draw_words(im, words, a.highlight - 1 if a.highlight else -1, tw / 2, th * 0.76, int(min(tw, th) * 0.14),
+                   color="white", hicolor="yellow", maxw=tw * 0.9)
+    n = len(list(fdir.glob("thumb-*.png"))) + 1
+    dest = fdir / f"thumb-{n}.png"
+    im.convert("RGB").save(dest)
+    tmp.unlink()
+    print(dest)
+
+
+def cmd_style_from(a):
+    p = Project(a.root)
+    refs = p.root / "refs"
+    refs.mkdir(exist_ok=True)
+    n = len([d for d in refs.iterdir() if d.is_dir()]) + 1
+    rd = refs / f"ref{n}"
+    rd.mkdir()
+    ytdlp = ["yt-dlp"] if shutil.which("yt-dlp") else ["uvx", "yt-dlp"]
+    run([*ytdlp, "-q", "-f", "b[height<=1080]/b", "-o", str(rd / "ref.%(ext)s"),
+         "--print-to-file", "%(title)s\n%(uploader)s\n%(duration)s", str(rd / "meta.txt"), "--no-simulate", a.url])
+    vid = next(rd.glob("ref.*"))
+    info = probe(vid)
+    if info["has_audio"]:
+        transcribe(vid, rd / "transcript.json")
+    words = []
+    if (rd / "transcript.json").exists():
+        words = [w for w in json.loads((rd / "transcript.json").read_text()).get("words", []) if w.get("type", "word") == "word"]
+    sc = subprocess.run(["ffmpeg", "-v", "info", "-i", str(vid), "-vf", "select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
+                        capture_output=True, text=True)
+    cuts = len(re.findall(r"pts_time:", sc.stderr))
+    dur = info["duration"]
+    from PIL import Image, ImageDraw
+    k = 12
+    ims = []
+    for i in range(k):
+        fn = rd / f".f{i}.jpg"
+        grab(vid, dur * (i + 0.5) / k, fn, 360)
+        ims.append(Image.open(fn))
+    w, h = ims[0].size
+    sheet = Image.new("RGB", (w * 4, h * 3), "black")
+    for i, im in enumerate(ims):
+        sheet.paste(im, ((i % 4) * w, (i // 4) * h))
+    sheet.save(rd / "sheet.jpg", quality=80)
+    for f_ in rd.glob(".f*.jpg"):
+        f_.unlink()
+    meta = (rd / "meta.txt").read_text().splitlines() if (rd / "meta.txt").exists() else []
+    print(f"reference: {rd}")
+    if meta:
+        print(f"title: {meta[0][:160]}")
+    print(f"{info['width']}x{info['height']} ({'vertical' if info['height'] > info['width'] else 'landscape'}), {fmt(dur)}")
+    print(f"pace: {cuts} hard cuts → one every {dur / max(cuts, 1):.1f}s; {len(words) / max(dur, 1) * 60:.0f} words/min")
+    print(f"contact sheet (look at it): {rd / 'sheet.jpg'}")
+    print(f"look closer: udha-video frames-of {rd / vid.name} <t>…")
+
+
+def cmd_frames_of(a):
+    for t in a.times:
+        dest = Path(a.video).with_name(f"f-{parse_t(t):07.2f}.jpg")
+        grab(Path(a.video), parse_t(t), dest)
+        print(dest)
+
+
+# ───────────────────────────── cli ─────────────────────────────
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="udha-video", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-C", dest="root", type=Path, default=Path.cwd(), help="project folder (default: cwd)")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sp.add_parser("init", help="make a project from a video (transcribes it)")
+    s.add_argument("video"); s.add_argument("--dir"); s.add_argument("--no-transcribe", action="store_true")
+    s.add_argument("--source", action="append", metavar="NAME=PATH", help="another recording of the same take (screen=…, camera=…)")
+    s.set_defaults(fn=cmd_init)
+
+    s = sp.add_parser("info", help="what the edit is now"); s.add_argument("--ranges", action="store_true"); s.set_defaults(fn=cmd_info)
+    s = sp.add_parser("transcript", help="transcript with ✂ on cut words")
+    s.add_argument("--from", dest="start"); s.add_argument("--to", dest="end"); s.add_argument("--words", action="store_true")
+    s.add_argument("--clip", help="a clip's transcript (its own seconds)"); s.set_defaults(fn=cmd_transcript)
+
+    s = sp.add_parser("fix-word", help="correct a mis-heard word (brand names) everywhere")
+    s.add_argument("old"); s.add_argument("new"); s.set_defaults(fn=cmd_fix_word)
+    s = sp.add_parser("cut", help="remove START–END (source s)"); s.add_argument("start"); s.add_argument("end"); s.set_defaults(fn=cmd_cut)
+    s = sp.add_parser("restore", help="bring START–END back"); s.add_argument("start"); s.add_argument("end"); s.set_defaults(fn=cmd_restore)
+    s = sp.add_parser("tighten", help="cut pauses (and fillers) using word timings")
+    s.add_argument("--gap", type=float, default=0.45); s.add_argument("--pad", type=float, default=0.08)
+    s.add_argument("--no-fillers", dest="fillers", action="store_false"); s.set_defaults(fn=cmd_tighten)
+
+    s = sp.add_parser("zoom", help="punch in START–END")
+    s.add_argument("start"); s.add_argument("end"); s.add_argument("--scale", type=float, default=1.25)
+    s.add_argument("--x", type=float, default=0.5); s.add_argument("--y", type=float, default=0.4)
+    s.add_argument("--clip", help="times are in this clip's seconds"); s.set_defaults(fn=cmd_zoom)
+    s = sp.add_parser("reframe", help="move the crop for START–END (vertical/square: where the subject is, 0–1)")
+    s.add_argument("start"); s.add_argument("end"); s.add_argument("--x", type=float, required=True)
+    s.add_argument("--y", type=float); s.add_argument("--clip"); s.set_defaults(fn=cmd_reframe)
+    s = sp.add_parser("text", help="on-screen text START–END")
+    s.add_argument("start"); s.add_argument("end"); s.add_argument("text")
+    s.add_argument("--style", choices=["title", "pop", "lower"], default="title")
+    s.add_argument("--pos", choices=["top", "center", "bottom"], default="center")
+    s.add_argument("--size", type=float, default=1.0); s.add_argument("--color"); s.add_argument("--box")
+    s.add_argument("--clip", help="times are in this clip's seconds"); s.set_defaults(fn=cmd_text)
+    s = sp.add_parser("remove", help="remove a zoom/text/reframe/layout/insert by id (z1, t2, r1, l1, i1, g1), or 'zooms' / 'texts' / 'inserts' / … / 'all'")
+    s.add_argument("id"); s.set_defaults(fn=cmd_remove)
+    s = sp.add_parser("captions", help="burned-in captions on|off")
+    s.add_argument("state", choices=["on", "off"]); s.add_argument("--style", choices=["pop", "plain"])
+    s.add_argument("--words", type=int); s.add_argument("--pos", choices=["top", "center", "bottom"])
+    s.add_argument("--color"); s.add_argument("--hicolor"); s.set_defaults(fn=cmd_captions)
+    s = sp.add_parser("aspect", help="source | 9:16 | 1:1 | 4:5 | 16:9")
+    s.add_argument("ratio"); s.add_argument("--focus-x", type=float); s.add_argument("--focus-y", type=float)
+    s.set_defaults(fn=cmd_aspect)
+    s = sp.add_parser("sources", help="the videos this edit can draw from"); s.set_defaults(fn=cmd_sources)
+    s = sp.add_parser("layout", help="which source(s) fill the frame, and how — for --from/--to, or the default")
+    s.add_argument("mode", choices=["full", "pip", "split"]); s.add_argument("srcs", nargs="+")
+    s.add_argument("--from", dest="start"); s.add_argument("--to", dest="end")
+    s.add_argument("--fit", action="store_true", help="show the whole source with bars instead of cropping to fill")
+    s.add_argument("--corner", choices=["br", "bl", "tr", "tl"], default="br")
+    s.add_argument("--size", type=float, default=0.3, help="pip: overlay height as a share of the frame's short edge")
+    s.add_argument("--shape", choices=["circle", "rounded", "rect"], default="circle")
+    s.add_argument("--ratio", type=float, default=0.5, help="split: share of the frame for the first source")
+    s.add_argument("--x", type=float); s.add_argument("--y", type=float)
+    s.add_argument("--over-x", dest="over_x", type=float); s.add_argument("--over-y", dest="over_y", type=float)
+    s.add_argument("--clip", help="lay out a clip (its sources, its seconds) instead of the main take")
+    s.set_defaults(fn=cmd_layout)
+    s = sp.add_parser("audio", help="which sources are heard: main | camera=1 screen=0.5 | default")
+    s.add_argument("mix", nargs="+"); s.add_argument("--clip"); s.set_defaults(fn=cmd_audio)
+    s = sp.add_parser("clips", help="extra material recorded or imported for this video, and where it's placed")
+    s.set_defaults(fn=cmd_clips)
+    s = sp.add_parser("add-clip", help="register new material as a clip (Udha does this when you record one)")
+    s.add_argument("--camera"); s.add_argument("--screen"); s.add_argument("--video"); s.add_argument("--image")
+    s.add_argument("--seconds", type=float, default=3.0, help="--image: how long a still runs")
+    s.add_argument("--about"); s.add_argument("--no-transcribe", action="store_true"); s.set_defaults(fn=cmd_add_clip)
+    s = sp.add_parser("place", help="put a clip (or part of it) into the video")
+    s.add_argument("clip"); s.add_argument("--at", help="main-take seconds it plays before, or start | end")
+    s.add_argument("--replace", nargs=2, metavar=("START", "END"), help="cut main START–END and play the clip there")
+    s.add_argument("--from", dest="start", help="clip seconds"); s.add_argument("--to", dest="end")
+    s.set_defaults(fn=cmd_place)
+    s = sp.add_parser("photos", help="stills taken for this video (thumbnails)"); s.set_defaults(fn=cmd_photos)
+    s = sp.add_parser("graphic", help="animated HTML overlay (HyperFrames): new NAME | S E NAME | look NAME T… | check NAME")
+    s.add_argument("args", nargs="*"); s.add_argument("--seconds", type=float, default=4.0)
+    s.add_argument("--clip"); s.set_defaults(fn=cmd_graphic)
+    s = sp.add_parser("music", help="background music file, or 'off'")
+    s.add_argument("file"); s.add_argument("--volume", type=float, default=0.12); s.set_defaults(fn=cmd_music)
+    s = sp.add_parser("undo"); s.set_defaults(fn=cmd_undo)
+    s = sp.add_parser("history"); s.set_defaults(fn=cmd_history)
+
+    s = sp.add_parser("render", help="render out/preview.mp4 (fast) or --final")
+    s.add_argument("--final", action="store_true"); s.add_argument("--output"); s.set_defaults(fn=cmd_render)
+    s = sp.add_parser("frames", help="grab frames to look at")
+    s.add_argument("times", nargs="*"); s.add_argument("--render", action="store_true", help="from the preview (output time)")
+    s.add_argument("--sheet", type=int, help="contact sheet of N evenly spaced frames")
+    s.add_argument("--src", help="which source to look at (udha-video sources; default main)")
+    s.add_argument("--clip", help="look at a clip instead (times in its seconds)"); s.set_defaults(fn=cmd_frames)
+    s = sp.add_parser("silences", help="ffmpeg silence detection")
+    s.add_argument("--min", type=float, default=0.5); s.add_argument("--db", type=int, default=-35); s.set_defaults(fn=cmd_silences)
+    s = sp.add_parser("thumbnail", help="thumbnail from a frame at TIME, or from a photo (--photo)")
+    s.add_argument("time", nargs="?"); s.add_argument("text", nargs="?"); s.add_argument("--ratio", default="16:9")
+    s.add_argument("--photo", help="a still from photos/ (udha-video photos) instead of a video frame")
+    s.add_argument("--clip"); s.add_argument("--src")
+    s.add_argument("--focus", type=float, default=0.5); s.add_argument("--focus-y", dest="focus_y", type=float, default=0.5)
+    s.add_argument("--highlight", type=int, help="1-based word to colour")
+    s.set_defaults(fn=cmd_thumbnail)
+    s = sp.add_parser("style-from", help="download a reference video and summarise its style")
+    s.add_argument("url"); s.set_defaults(fn=cmd_style_from)
+    s = sp.add_parser("frames-of", help="frames from any video file"); s.add_argument("video"); s.add_argument("times", nargs="+")
+    s.set_defaults(fn=cmd_frames_of)
+
+    a = ap.parse_args()
+    a.root = a.root.resolve()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
