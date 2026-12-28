@@ -26,7 +26,7 @@ struct SlackChannel {
             guard let id = row["id"] as? String, LiveService.slack.accepts(id),
                   let name = row["name"] as? String, !name.isEmpty,
                   row["is_channel"] as? Bool == true, row["is_private"] as? Bool == false,
-                  row["is_archived"] as? Bool == false, row["is_ext_shared"] as? Bool != true
+                  row["is_archived"] as? Bool == false, (row["is_ext_shared"] as? NSNumber) === kCFBooleanFalse
             else { return nil }
             return Self(id:id,name:name)
         }

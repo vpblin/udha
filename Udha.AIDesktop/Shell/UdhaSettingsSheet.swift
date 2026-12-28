@@ -1152,6 +1152,7 @@ struct UdhaSettingsSheet: View {
                     if core.keychain.has(.todoistAPIToken) {
                         Button("Clear") {
                             core.keychain.delete(.todoistAPIToken)
+                            core.planner.connect(token: nil, config: core.config.config.todoist)
                             flash("Todoist token cleared")
                         }
                         .udhaButton(.bare, height: 28, hPadding: 8)
@@ -1405,7 +1406,10 @@ struct UdhaSettingsSheet: View {
             if key == .elevenLabsAPIKey { elevenLabsKey = "" }
             if key == .anthropicAPIKey { anthropicKey = "" }
             if key == .linearAPIKey { linearKey = "" }
-            if key == .todoistAPIToken { todoistKey = "" }
+            if key == .todoistAPIToken {
+                todoistKey = ""
+                core.planner.connect(token: trimmed, config: core.config.config.todoist)
+            }
             if key == .togglAPIToken { togglKey = "" }
         } catch {
             flash("Could not save \(label)")

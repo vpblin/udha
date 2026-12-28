@@ -109,9 +109,6 @@ final class MeetingRecorder {
 
         let jsonl = TranscriptJSONLWriter(meetingFolder: meetingFolder)
         jsonlWriter = jsonl
-        transcript.onAppend = { segments in
-            jsonl.append(segments)
-        }
 
         if cfg.keepAudioRecordings {
             let audioDir = meetingFolder.appendingPathComponent("audio", isDirectory: true)
@@ -127,6 +124,13 @@ final class MeetingRecorder {
         self.engine = engine
         await engine.setOnSegments { [weak self] segments in
             self?.transcript.append(segments)
+            do {
+                try await jsonl.appendConfirmed(segments)
+                return true
+            } catch {
+                Log.meeting.error("Transcript save failed. Retaining any pending audio.")
+                return false
+            }
         }
         await engine.setOnHealthChange { [weak self] healthy in
             self?.sttHealthy = healthy

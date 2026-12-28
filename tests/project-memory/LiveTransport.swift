@@ -13,7 +13,7 @@ extension ExistingLogin {
 enum InboxKey {
     static func get(_ key: String) throws -> String { fatalError("Unexpected credential fallback") }
 }
-final class InboxNoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {}
+
 enum MeetilyDatabase {
     static func withCopy<T>(_ body: (Int) throws -> T) throws -> T { try body(1) }
     static func rows(_ db: Int,_ sql:String,bind:[String]) throws -> [[String?]] {
@@ -25,6 +25,7 @@ enum MeetilyDatabase {
 final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     static var requests = 0
     static var history = 0
+    static var sharing = #","is_ext_shared":false"#
     static var order = [String]()
     static var status = 200
     static var revoke = false
@@ -44,7 +45,7 @@ final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         let response = HTTPURLResponse(url:request.url!,statusCode:Self.status,httpVersion:nil,headerFields:nil)!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         let body: String
-        let channel = #"{"id":"C12345678","name":"general","is_private":false,"is_archived":false,"is_channel":true}"#
+        let channel = #"{"id":"C12345678","name":"general","is_private":false,"is_archived":false,"is_channel":true\#(Self.sharing)}"#
         switch request.url!.lastPathComponent {
         case "auth.test":
             Self.order.append(team)
@@ -73,6 +74,13 @@ final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         var invalid = source
         invalid.existing = .github("fixture")
         precondition(!invalid.allows(.brain,folder:path))
+        let legacy = LiveConnection(service:.linear,scope:"ABC",access:[path:[.brain]],existing:.udha)
+        try ConnectionLibrary(folders:[path],sources:[legacy]).persist()
+        let refused = await legacy.lookup(folder:path,client:.brain,query:"title")
+        precondition(refused.page == nil && refused.failure != nil && FixtureProtocol.requests == 0)
+        var restrictedKey = legacy
+        restrictedKey.existing = .restrictedLinear
+        precondition(restrictedKey.allows(.brain,folder:path))
         let local = LiveConnection(service:.meetily,scope:"testmeeting",access:[path:[.brain]])
         try ConnectionLibrary(folders:[path],sources:[source,local]).persist()
         let denied = await source.lookup(folder:path,client:.codex,query:"test")
@@ -101,6 +109,16 @@ final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             catch is MemoryFailure {}
         }
         precondition(FixtureProtocol.history == before && Array(FixtureProtocol.order.prefix(2)) == ["first","second"])
+        for sharing in ["", #","is_ext_shared":true"#, #","is_ext_shared":"false""#, #","is_ext_shared":0"#] {
+            FixtureProtocol.sharing = sharing
+            for hint in ["Workspace:#general", "Workspace:C12345678"] {
+                do { _ = try await search(hint); fatalError("Unverified channel") }
+                catch is MemoryFailure {}
+            }
+            precondition(FixtureProtocol.history == before)
+        }
+        FixtureProtocol.sharing = #","is_ext_shared":false"#
+        print("Unverified sharing and unsupported saved Linear login denied without downstream requests")
         let restricted = try await search("ExampleCo:#GENERAL")
         let serialized = String(decoding:try JSONEncoder().encode(restricted),as:UTF8.self)
         precondition(restricted.page?.hits.count == 1 && !serialized.contains("synthetic answer"))

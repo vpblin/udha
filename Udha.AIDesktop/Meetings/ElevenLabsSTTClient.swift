@@ -56,10 +56,13 @@ actor ElevenLabsSTTClient {
     /// (video captions). Only Scribe returns them, so when meetings
     /// use the other protocol these requests go to ElevenLabs, if a key is saved.
     func transcribe(wav: Data, diarize: Bool, languageCode: String?,
-                    needsWordTimings: Bool = false) async throws -> STTResult {
+                    needsWordTimings: Bool = false, expectedDestination: Data? = nil) async throws -> STTResult {
         let meetings = await MainActor.run { config.config.meetings }
         let (modelID, baseURL, api) = try Self.route(meetings, needsWordTimings: needsWordTimings,
                                                      hasElevenLabsKey: keychain.has(.elevenLabsAPIKey))
+        if let expectedDestination, expectedDestination != PendingChunk.destination(api: api, url: baseURL) {
+            throw ElevenLabsError.invalidEndpoint
+        }
         let openAIShape = api == "openai"
         guard let base = URLComponents(string: baseURL), let host = base.host,
               ["http","https"].contains(base.scheme?.lowercased() ?? ""), base.user == nil,

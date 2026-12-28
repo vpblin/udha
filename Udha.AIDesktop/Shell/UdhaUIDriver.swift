@@ -46,7 +46,6 @@ struct UdhaUIDriver: ViewModifier {
         if Self.enabled {
             content.onReceive(DistributedNotificationCenter.default().publisher(for: Self.name)) { note in
                 guard let cmd = note.userInfo?["cmd"] as? String else { return }
-                Log.app.info("UIDriver: \(cmd)")
                 run(cmd)
             }
         } else {
@@ -199,108 +198,11 @@ struct UdhaUIDriver: ViewModifier {
             try? ClaudeStatusSidecar.prepareScratch()
             try? lines.joined(separator: "\n").write(toFile: ClaudeStatusSidecar.scratchDirectory.appendingPathComponent("calendar-busy.tsv").path, atomically: true, encoding: .utf8)
             Log.app.info("UIDriver: wrote \(lines.count) busy events")
-        case "planner":
-            // planner:connect | planner:refresh | planner:dump → planner.json
-            // Read only: tasks may be the user's real Todoist.
-            let planner = core.planner
-            Task {
-                do {
-                    switch parts.count > 1 ? parts[1] : "" {
-                    case "connect":
-                        planner.connect(token: core.keychain.get(.todoistAPIToken), config: core.config.config.todoist)
-                        await planner.refresh()
-                    case "refresh": await planner.refresh()
-                    default: break
-                    }
-                    Log.app.info("UIDriver: planner \(parts.dropFirst().joined(separator: ":")) ok")
-                } catch {
-                    Log.app.error("UIDriver: planner failed: \(error.localizedDescription)")
-                    UdhaUIDriver.dump("planner-error.txt", error.localizedDescription)
-                }
-                let rows = planner.tasks.map { ["title": $0.title, "client": $0.client, "day": $0.day,
-                                                "done": $0.isDone ? "1" : "0", "todoist": $0.todoistID ?? ""] }
-                let state: [String: Any] = ["source": planner.source == .todoist ? "todoist" : "local",
-                                            "synced": planner.syncedAt.map { "\($0)" } ?? "",
-                                            "error": planner.syncError ?? "", "tasks": rows]
-                UdhaUIDriver.dump("planner.json", state)
-            }
-        case "snapshot":
-            // snapshot:<name> → <name>.png of the main window, drawn by the app itself
-            // (needs no Screen Recording permission).
-            let name = (parts.count > 1 ? parts[1] : "window").filter { $0.isLetter || $0.isNumber || $0 == "-" }
-            Task {
-                try? await Task.sleep(for: .milliseconds(600))
-                guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 600 }),
-                      let view = window.contentView?.superview ?? window.contentView,
-                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-                view.cacheDisplay(in: view.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    UdhaUIDriver.dump(name + ".png", "")
-                    try? png.write(to: ClaudeStatusSidecar.scratchDirectory.appendingPathComponent(name + ".png"))
-                }
-            }
-        case "time":
-            // time:dump → time.json (this week as the Time section shows it)
-            let start = TimeTracker.weekStart(containing: Date())
-            core.time.refresh(weekStarting: start)
-            Task {
-                for _ in 0..<30 where core.time.isComputing || core.time.week(starting: start) == nil {
-                    try? await Task.sleep(for: .seconds(1))
-                }
-                let w = core.time.week(starting: start)
-                UdhaUIDriver.dump("time.json", ["source": core.time.source == .toggl ? "toggl" : "rules",
-                                                "error": core.time.togglError ?? "",
-                                                "minutes": w?.minutes ?? -1,
-                                                "clients": (w?.clients ?? []).map { ["name": $0.name, "minutes": $0.minutes] },
-                                                "days": (w?.days ?? []).map { ["day": "\($0.date)", "minutes": $0.minutes] }])
-            }
-        case "meetily":
-            // meetily:dump → meetily.json (list + first meeting's transcript length)
-            Task {
-                await core.meetily.refresh()
-                let first = core.meetily.meetings.first
-                if let first { await core.meetily.loadTranscript(for: first.id) }
-                UdhaUIDriver.dump("meetily.json", ["error": core.meetily.loadError ?? "",
-                                                   "count": core.meetily.meetings.count,
-                                                   "titles": core.meetily.meetings.prefix(5).map(\.title),
-                                                   "firstSummaryChars": first?.summaryMarkdown?.count ?? 0,
-                                                   "firstTranscriptLines": first.map { core.meetily.transcripts[$0.id]?.count ?? -1 } ?? -1])
-            }
-        case "brain" where parts.count > 1 && parts[1] == "daily":
-            Task { await core.brain.loadDaily(config: core.config.config.brain, todoistToken: core.keychain.get(.todoistAPIToken)) }
-        case "brain":
-            // brain:ask:<question> → ~/.udha/runtime/brain.json when answered
-            guard parts.count > 2, parts[1] == "ask" else { return }
-            Task {
-                await core.brain.ask(parts[2], config: core.config.config.brain,
-                                     todoistToken: core.keychain.get(.todoistAPIToken))
-                let t = core.brain.turns.first
-                UdhaUIDriver.dump("brain.json", ["question": t?.question ?? "", "answer": t?.answer?.answer ?? "",
-                                                 "failure": t?.failure ?? "",
-                                                 "sources": t?.answer?.sources.map(\.id) ?? [],
-                                                 "actions": t?.answer?.actions?.map(\.summary) ?? [],
-                                                 "todoistError": t?.answer?.todoistError ?? ""])
-            }
         case "overlay":
             NotificationCenter.default.post(name: .udhaOverlayDriverBloom,
                                             object: parts.count > 1 && parts[1] == "bloom")
         default:
-            Log.app.error("UIDriver: unknown command \(cmd)")
-        }
-    }
-}
-
-extension UdhaUIDriver {
-    /// Writes a test-run result to ~/.udha/runtime/<name> (JSON for dictionaries, text otherwise).
-    static func dump(_ name: String, _ value: Any) {
-        let dir = ClaudeStatusSidecar.scratchDirectory
-        try? ClaudeStatusSidecar.prepareScratch()
-        let url = dir.appendingPathComponent(name)
-        if JSONSerialization.isValidJSONObject(value),
-           let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: url)
-        } else {
-            try? "\(value)".write(to: url, atomically: true, encoding: .utf8)
+            Log.app.error("UIDriver: unknown command")
         }
     }
 }

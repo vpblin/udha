@@ -104,6 +104,7 @@ final class PlannerStore {
 
     private var localTasks: [PlannerTask] = []
     private var client: TodoistClient?
+    private var accountGeneration = UUID()
     private var map: TodoistPlannerMap?
     private var todoistConfig = TodoistPlannerConfig()
     /// Todoist ids keep the same row id across reloads, so SwiftUI rows don't jump.
@@ -138,17 +139,20 @@ final class PlannerStore {
     func connect(token: String?, config: TodoistPlannerConfig) {
         todoistConfig = config
         let token = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard (client?.token ?? "") != token else { return }
+        accountGeneration = UUID()
+        doneToday.removeAll()
+        rowIDs.removeAll()
+        isSyncing = false
+        map = nil
         if token.isEmpty {
-            guard source != .local else { return }
             source = .local
             client = nil
-            map = nil
             tasks = localTasks
             syncError = nil
             syncedAt = nil
             return
         }
-        guard client?.token != token else { return }
         client = TodoistClient(token: token)
         source = .todoist
         tasks = []
@@ -158,15 +162,17 @@ final class PlannerStore {
 
     func refresh() async {
         guard let client, !isSyncing else { return }
+        let generation = accountGeneration
         isSyncing = true
-        defer { isSyncing = false }
+        defer { if generation == accountGeneration { isSyncing = false } }
         do {
             let snap = try await client.snapshot()
-            guard self.client?.token == client.token else { return }
+            guard generation == accountGeneration else { return }
             apply(snap)
             syncError = nil
             syncedAt = Date()
         } catch {
+            guard generation == accountGeneration else { return }
             syncError = error.localizedDescription
         }
     }
@@ -188,22 +194,30 @@ final class PlannerStore {
     }
 
     func save(_ task: PlannerTask) async throws {
-        guard source == .todoist, let client else { return try saveLocal(task) }
+        guard source == .todoist, let client else {
+            guard task.todoistID == nil else { throw CancellationError() }
+            return try saveLocal(task)
+        }
+        let generation = accountGeneration
         let task = try task.validated(allowNoDay: true)
         guard let map else { throw TodoistClient.Failure(message: "Todoist hasn't loaded yet. Try again in a moment.") }
         guard let tid = task.todoistID else {
             let place = map.placement(for: task.client)
             try await client.add(content: task.title, projectId: place.projectId, sectionId: place.sectionId,
                                  labels: map.label(for: task.client).map { [$0] } ?? [], day: task.day.isEmpty ? nil : task.day)
+            guard generation == accountGeneration else { throw CancellationError() }
             return await refresh()
         }
         let old = tasks.first { $0.id == task.id }
+        guard old?.todoistID == tid else { throw CancellationError() }
         if let old, old.isDone != task.isDone {
             if task.isDone {
                 try await client.close(id: tid)
+                guard generation == accountGeneration else { throw CancellationError() }
                 doneToday[tid] = task
             } else {
                 try await client.reopen(id: tid)
+                guard generation == accountGeneration else { throw CancellationError() }
                 doneToday[tid] = nil
             }
             tasks = tasks.map { $0.id == task.id ? task : $0 }
@@ -216,8 +230,10 @@ final class PlannerStore {
                                 content: old?.title != task.title ? task.title : nil,
                                 labels: clientChanged ? map.labels(task.labels ?? [], for: task.client) : nil,
                                 day: old?.day != task.day ? task.day : nil)
+        guard generation == accountGeneration else { throw CancellationError() }
         if let destination {
             try await client.move(id: tid, to: destination)
+            guard generation == accountGeneration else { throw CancellationError() }
         }
         await refresh()
     }
@@ -225,7 +241,9 @@ final class PlannerStore {
     func remove(id: UUID) async throws {
         guard source == .todoist, let client else { return try removeLocal(id: id) }
         guard let tid = tasks.first(where: { $0.id == id })?.todoistID else { return }
+        let generation = accountGeneration
         try await client.delete(id: tid)
+        guard generation == accountGeneration else { throw CancellationError() }
         doneToday[tid] = nil
         tasks.removeAll { $0.id == id }
         await refresh()
@@ -234,11 +252,13 @@ final class PlannerStore {
     @discardableResult
     func addSuggestions(_ proposed: [PlannerTask]) async throws -> Int {
         guard source == .todoist else { return try addSuggestionsLocal(proposed) }
+        let generation = accountGeneration
         var seen = Set(tasks.map(SuggestionKey.init))
         var added = 0
         for p in proposed {
             let task = try p.validated(allowNoDay: true)
             guard seen.insert(SuggestionKey(task)).inserted else { continue }
+            guard generation == accountGeneration else { throw CancellationError() }
             try await save(PlannerTask(title: task.title, client: task.client, day: task.day))
             added += 1
         }

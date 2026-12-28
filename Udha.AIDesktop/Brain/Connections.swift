@@ -54,7 +54,7 @@ enum ExistingLogin: Codable, Equatable, Hashable {
         case .github: service == .github
         case .slack, .restrictedSlack: service == .slack
         case .restrictedLinear: service == .linear
-        case .udha: [.linear, .todoist, .toggl].contains(service)
+        case .udha: [.todoist, .toggl].contains(service)
         }
     }
 }

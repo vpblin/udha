@@ -167,6 +167,7 @@ struct AudioChunk: Sendable {
     var pcm: Data
     /// Peak RMS over the chunk as % of Int16 full scale — the silence gate.
     var peakRMSPercent: Double
+    var destinationID: Data? = nil
 }
 
 /// Live, chronologically-merged transcript of a recording in progress. STT
@@ -175,12 +176,6 @@ struct AudioChunk: Sendable {
 @MainActor @Observable
 final class MeetingTranscript {
     private(set) var segments: [TranscriptSegment] = []
-    /// Fired with each batch as it arrives (feeds the JSONL writer).
-    var onAppend: (([TranscriptSegment]) -> Void)?
-    /// A second fan-out, for the mobile bridge's `meeting_live` push.
-    /// Separate from `onAppend` rather than replacing it, because that one is
-    /// already spoken for by the JSONL writer and a single closure means
-    /// whichever observer registers last silently wins.
     var onAppendRemote: (([TranscriptSegment]) -> Void)?
 
     func append(_ new: [TranscriptSegment]) {
@@ -189,7 +184,6 @@ final class MeetingTranscript {
             let idx = insertionIndex(for: seg.startTime)
             segments.insert(seg, at: idx)
         }
-        onAppend?(new)
         onAppendRemote?(new)
     }
 
@@ -231,22 +225,43 @@ final class TranscriptJSONLWriter: @unchecked Sendable {
     }
 
     func append(_ segments: [TranscriptSegment]) {
+        queue.async { [self] in
+            do { try write(segments) }
+            catch { Log.meeting.error("Transcript append failed") }
+        }
+    }
+
+    func appendConfirmed(_ segments: [TranscriptSegment]) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                do {
+                    try write(segments)
+                    continuation.resume()
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func write(_ segments: [TranscriptSegment]) throws {
         guard !segments.isEmpty else { return }
-        let lines: [Data] = segments.compactMap { try? encoder.encode($0) }
-        queue.async { [url] in
-            var blob = Data()
-            for line in lines {
-                blob.append(line)
-                blob.append(0x0A)
-            }
-            if let handle = try? FileHandle(forWritingTo: url) {
-                // Throwing forms: the plain ones crash on a full disk on Linux.
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: blob)
-                try? handle.close()
-            } else {
-                try? blob.write(to: url)
-            }
+        var blob = Data()
+        for segment in segments {
+            blob.append(try encoder.encode(segment))
+            blob.append(0x0A)
+        }
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try blob.write(to: url, options: .withoutOverwriting)
+            return
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        let start = try handle.seekToEnd()
+        do {
+            try handle.write(contentsOf: blob)
+            try handle.synchronize()
+        } catch {
+            try? handle.truncate(atOffset: start)
+            throw error
         }
     }
 

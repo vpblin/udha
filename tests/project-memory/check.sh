@@ -14,6 +14,7 @@ build/memory-tests/permissions
 sed 's@URL.applicationSupportDirectory.appendingPathComponent("Udha.AI/Connections.json")@fixtureDir.appendingPathComponent("Connections.json")@' Udha.AIDesktop/Brain/Connections.swift > build/memory-tests/FixtureConnections.swift
 sed -e 's/let file = try ProjectFile(folder)/let file = try ProjectFile(folder, root: fixtureDir)/' -e 's/config.urlCache = nil/config.urlCache = nil; config.protocolClasses = [FixtureProtocol.self]/' Udha.AIDesktop/Brain/ConnectionReader.swift > build/memory-tests/FixtureReader.swift
 grep -q 'fixtureDir.appendingPathComponent' build/memory-tests/FixtureConnections.swift
-grep -q 'FixtureProtocol.self' build/memory-tests/FixtureReader.swift
-swiftc -module-cache-path "$PWD/build/memory-tests/cache" Udha.AIDesktop/Brain/{Workflow,TokenPolicy,MemoryReview,ProjectMemory,ProjectLive,LiveRequests,RecoveryDraft,SlackChannel}.swift build/memory-tests/{FixtureConnections,FixtureReader}.swift tests/project-memory/LiveTransport.swift -o build/memory-tests/live
+test "$(grep -c 'FixtureProtocol.self' build/memory-tests/FixtureReader.swift)" -eq 2
+{ echo 'import Foundation'; sed -n '/^final class InboxNoRedirect:/,/^}/p' Udha.AIDesktop/AskInbox/InboxService.swift; } > build/memory-tests/Redirect.swift
+swiftc -module-cache-path "$PWD/build/memory-tests/cache" Udha.AIDesktop/Brain/{Workflow,TokenPolicy,MemoryReview,ProjectMemory,ProjectLive,LiveRequests,RecoveryDraft,SlackChannel}.swift build/memory-tests/{FixtureConnections,FixtureReader}.swift build/memory-tests/Redirect.swift tests/project-memory/LiveTransport.swift -o build/memory-tests/live
 build/memory-tests/live

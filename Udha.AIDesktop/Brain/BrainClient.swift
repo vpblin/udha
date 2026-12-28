@@ -174,7 +174,7 @@ enum BrainClient {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             var env = ["HOME": home, "USER": NSUserName(), "LANG": "en_US.UTF-8",
                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-            if let todoistToken, !todoistToken.isEmpty { env["SHCTX_TODOIST_TOKEN"] = todoistToken }
+            if args.first == "todoist-apply", let todoistToken, !todoistToken.isEmpty { env["SHCTX_TODOIST_TOKEN"] = todoistToken }
             process.environment = env
             let out = Pipe(), err = Pipe(), input = Pipe()
             process.standardOutput = out

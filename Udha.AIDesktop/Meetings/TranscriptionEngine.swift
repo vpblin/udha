@@ -19,7 +19,7 @@ actor TranscriptionEngine {
     private(set) var isHealthy = true
     /// Mirrors isHealthy onto the main actor for UI.
     var onHealthChange: (@MainActor (Bool) -> Void)?
-    var onSegments: (@MainActor ([TranscriptSegment]) -> Void)?
+    var onSegments: (@MainActor ([TranscriptSegment]) async -> Bool)?
 
     private let maxQueuedChunks = 200
 
@@ -29,7 +29,7 @@ actor TranscriptionEngine {
         self.config = config
     }
 
-    func setOnSegments(_ handler: @escaping @MainActor ([TranscriptSegment]) -> Void) {
+    func setOnSegments(_ handler: @escaping @MainActor ([TranscriptSegment]) async -> Bool) {
         onSegments = handler
     }
 
@@ -43,6 +43,8 @@ actor TranscriptionEngine {
             Log.meeting.debug("STT: dropping silent \(chunk.source.rawValue) chunk (\(Int(chunk.duration))s, peak \(String(format: "%.2f", chunk.peakRMSPercent))%)")
             return
         }
+        var chunk = chunk
+        chunk.destinationID = PendingChunk.destination(api: cfg.sttAPI, url: cfg.sttBaseURL)
         // Kept on disk until transcribed, so a chunk still queued when the
         // meeting ends is retried later. Audio is only saved if that's allowed.
         if let folder = recoveryFolder, cfg.keepAudioRecordings {
@@ -105,18 +107,20 @@ actor TranscriptionEngine {
                 Log.meeting.debug("STT: uploading \(source.rawValue) chunk (\(Int(chunk.duration))s @ \(String(format: "%.1f", chunk.startOffset))s)")
                 let wav = await MainActor.run { AudioPlayer.wrapAsWAV(chunk.pcm, sampleRate: 16000, channels: 1) }
                 let diarize = source == .system && cfg.diarizeSystemAudio
+                guard let destination = chunk.destinationID else { throw ElevenLabsError.invalidEndpoint }
                 let result = try await stt.transcribe(
                     wav: wav,
                     diarize: diarize,
-                    languageCode: cfg.languageCode.isEmpty ? nil : cfg.languageCode
+                    languageCode: cfg.languageCode.isEmpty ? nil : cfg.languageCode,
+                    expectedDestination: destination
                 )
                 guard !Task.isCancelled else { return }
                 queues[source]?.removeFirst()
                 attempt = 0
                 setHealthy(true)
                 let segments = Self.buildSegments(from: result, chunk: chunk, diarized: diarize)
-                if !segments.isEmpty, let deliver = onSegments {
-                    await MainActor.run { deliver(segments) }
+                if !segments.isEmpty {
+                    guard let deliver = onSegments, await deliver(segments) else { continue }
                 }
                 if let folder = recoveryFolder { PendingChunk.remove(chunk, folder: folder) }
             } catch {

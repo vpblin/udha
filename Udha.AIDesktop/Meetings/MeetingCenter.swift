@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Observation
 
 /// One live meeting: the metadata, its recorder, its intelligence loop, and
@@ -247,6 +248,8 @@ final class MeetingCenter {
             return nil
         }
         guard !parts.contains(where: { finalizingIDs.contains($0.id) }) else { return nil }
+
+        guard parts.allSatisfy({ PendingChunk.canJoin(store.folderURL(for: $0)) }) else { return nil }
 
         // Each part's length on the joined line: its audio when it has any
         // (the archives are active time, exactly what the transcript counts),
@@ -534,18 +537,31 @@ nonisolated struct PendingChunk: Codable, Sendable {
     let start: Double
     let duration: Double
     let pcm: Data
+    let destinationID: Data?
+
+    static func destination(api: String, url: String) -> Data {
+        Data(SHA256.hash(data: Data((api + "\u{0}" + url).utf8)))
+    }
+
+    // Joining rewrites the audio archive before the source folders are removed.
+    static func canJoin(_ folder: URL) -> Bool {
+        let pending = folder.appendingPathComponent(".udha-pending")
+        do { return try FileManager.default.contentsOfDirectory(atPath: pending.path).isEmpty }
+        catch CocoaError.fileReadNoSuchFile { return true }
+        catch { return false }
+    }
 
     private static func url(stream: String, start: Double, folder: URL) -> URL {
         folder.appendingPathComponent(".udha-pending/\(stream)-\(start.bitPattern).chunk")
     }
 
     static func stage(_ chunk: AudioChunk, folder: URL) throws {
-        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        guard FileManager.default.fileExists(atPath: folder.path) else { throw CocoaError(.fileNoSuchFile) }
         try FileManager.default.createDirectory(at: folder.appendingPathComponent(".udha-pending"),
                                                 withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        try encoder.encode(Self(stream: chunk.source.rawValue, start: chunk.startOffset, duration: chunk.duration, pcm: chunk.pcm))
+        try encoder.encode(Self(stream: chunk.source.rawValue, start: chunk.startOffset, duration: chunk.duration, pcm: chunk.pcm, destinationID: chunk.destinationID))
             .write(to: url(stream: chunk.source.rawValue, start: chunk.startOffset, folder: folder), options: .atomic)
     }
 
@@ -573,7 +589,7 @@ nonisolated struct PendingChunk: Codable, Sendable {
     static func load(_ file: URL) -> AudioChunk? {
         guard let saved = try? PropertyListDecoder().decode(Self.self, from: Data(contentsOf: file)),
               let source = TranscriptSource(rawValue: saved.stream) else { return nil }
-        return AudioChunk(source: source, startOffset: saved.start, duration: saved.duration, pcm: saved.pcm, peakRMSPercent: 100)
+        return AudioChunk(source: source, startOffset: saved.start, duration: saved.duration, pcm: saved.pcm, peakRMSPercent: 100, destinationID: saved.destinationID)
     }
 }
 
@@ -610,17 +626,20 @@ extension MeetingCenter {
                 try? FileManager.default.moveItem(at: file, to: file.appendingPathExtension("unreadable"))
                 continue
             }
+            // Older chunks have no verified recipient. Leave them on disk.
+            guard let destination = chunk.destinationID,
+                  destination == PendingChunk.destination(api: settings.sttAPI, url: settings.sttBaseURL) else { continue }
             let diarize = chunk.source == .system && settings.diarizeSystemAudio
             do {
                 let result = try await stt.transcribe(wav: AudioPlayer.wrapAsWAV(chunk.pcm, sampleRate: 16000, channels: 1),
-                                                      diarize: diarize, languageCode: settings.languageCode.isEmpty ? nil : settings.languageCode)
+                                                      diarize: diarize, languageCode: settings.languageCode.isEmpty ? nil : settings.languageCode,
+                                                      expectedDestination: destination)
                 // Deleted, split or already handled while this was running.
                 guard store.meetings.contains(where: { $0.id == meeting.id }), FileManager.default.fileExists(atPath: file.path) else { return true }
                 let segments = TranscriptionEngine.buildSegments(from: result, chunk: chunk, diarized: diarize)
                 if !segments.isEmpty {
                     let writer = TranscriptJSONLWriter(meetingFolder: folder)
-                    writer.append(segments)
-                    writer.flushSync()
+                    try await writer.appendConfirmed(segments)
                     added = true
                 }
                 try? FileManager.default.removeItem(at: file)

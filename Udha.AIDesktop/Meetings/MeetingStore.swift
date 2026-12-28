@@ -259,6 +259,7 @@ final class MeetingStore {
     /// parts.
     func join(_ parts: [Meeting], starts: [TimeInterval]) -> Meeting? {
         guard parts.count >= 2, parts.count == starts.count else { return nil }
+        guard parts.allSatisfy({ PendingChunk.canJoin(folderURL(for: $0)) }) else { return nil }
         let base = parts[0]
         let baseFolder = folderURL(for: base)
         var lines: [TranscriptSegment] = []
@@ -274,8 +275,6 @@ final class MeetingStore {
             let n = loadUserNotes(for: part).trimmingCharacters(in: .whitespacesAndNewlines)
             if !n.isEmpty { notes.append(n) }
             if part.id != base.id {
-                do { try PendingChunk.move(from: folderURL(for: part), to: baseFolder, shift: start) }
-                catch { Log.meeting.error("MeetingStore: waiting audio of \(part.folderName) was not kept: \(error.localizedDescription)") }
                 for (language, table) in loadTranslations(for: part) {
                     translations[language, default: [:]].merge(table) { mine, _ in mine }
                 }
