@@ -900,6 +900,7 @@ final class SessionManager: ObservableObject {
     /// `sourceSessionID`, when provided, supplies the working directory and
     /// command to clone (so "run an agent on this session" reuses its folder).
     /// Otherwise `directory` is used with the default `claude` command.
+    /// A plain command is not cloned, see `agentLaunch`.
     @discardableResult
     /// `extra` wins when it pins a permission mode itself: the default
     /// `--permission-mode acceptEdits` is dropped rather than passed twice.
@@ -914,6 +915,16 @@ final class SessionManager: ObservableObject {
             out.append(args[i]); i += 1
         }
         return out + extra
+    }
+
+    /// What an agent run started from `source` launches. A plain command has no
+    /// assistant to take the prompt, and replaying it could repeat its side
+    /// effects, so the run gets Claude in the same folder, as on a remote host.
+    static func agentLaunch(from source: SessionConfig) -> (command: String, args: [String], env: [String: String]) {
+        guard source.tool != nil else { return ("claude", SessionConfig.defaultClaudeArgs, [:]) }
+        return (source.command,
+                SessionConfig.normalizedClaudeArgs(command: source.command, args: source.args),
+                source.env)
     }
 
     func runAgent(_ agent: Agent, sourceSessionID: UUID? = nil, directory: String? = nil,
@@ -949,9 +960,7 @@ final class SessionManager: ObservableObject {
             dir = directory ?? src.directory
             // An agent run sits in the folder it was launched from.
             folderID = src.folderID
-            command = src.command
-            args = SessionConfig.normalizedClaudeArgs(command: src.command, args: src.args)
-            env = src.env
+            (command, args, env) = Self.agentLaunch(from: src)
             // Nest one level deep: if the source is itself an agent run, attach
             // to its parent so all runs for a project sit under that project.
             parentID = src.parentSessionID ?? src.id

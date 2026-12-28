@@ -261,7 +261,7 @@ final class TmuxSession: @unchecked Sendable {
     /// land in Claude's environment — and therefore in every hook subprocess it
     /// spawns, which is how the hook script knows which Udha session it belongs
     /// to.
-    private func launchCommand() -> String {
+    func launchCommand() -> String {
         // PATH first so a per-session override in `env` still wins.
         var assignments: [String] = ["PATH=\(shellEscape(Self.loginPath))"]
         if sidecarSettingsPath != nil {
