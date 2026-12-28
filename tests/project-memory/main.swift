@@ -19,11 +19,11 @@ let two = try ProjectFile(root.path+"/Two",root:root)
 try fm.createSymbolicLink(at:root.appendingPathComponent("alias"), withDestinationURL:fm.homeDirectoryForCurrentUser.appendingPathComponent("Library"))
 rejected { _ = try ProjectFile(root.path+"/alias",root:root) }
 rejected { _ = try ProjectFile(fm.homeDirectoryForCurrentUser.path,root:root) }
-for path in ["/Users/x/Projects/One", "/Users/x/Projects/One/tools", "/Users/x/Projects/library/One"] {
-    try check(ProjectFile.permits(path,home:"/Users/x"), "allowed folder: " + path)
+for path in ["/fixtures/x/Projects/One", "/fixtures/x/Projects/One/tools", "/fixtures/x/Projects/library/One"] {
+    try check(ProjectFile.permits(path,home:"/fixtures/x"), "allowed folder: " + path)
 }
-for path in ["/Users/x", "/Users/x/Projects", "/Users/x/Library/One", "/Users/x/library/One", "/Users/y/Work/One", "/Users/xy/Work/One"] {
-    try check(!ProjectFile.permits(path,home:"/Users/x"), "blocked folder: " + path)
+for path in ["/fixtures/x", "/fixtures/x/Projects", "/fixtures/x/Library/One", "/fixtures/x/library/One", "/fixtures/y/Work/One", "/fixtures/xy/Work/One"] {
+    try check(!ProjectFile.permits(path,home:"/fixtures/x"), "blocked folder: " + path)
 }
 let session = UUID()
 rejected { try one.update { try $0.record("sample",session:session,lesson:false) } }
