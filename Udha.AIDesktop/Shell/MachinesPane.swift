@@ -35,6 +35,9 @@ struct MachinesPane: View {
             VStack(alignment: .leading, spacing: UdhaTheme.cardGap) {
                 if let note = machine.offlineNote { offlineBanner(note) }
                 headerCard
+                // It reaches any alias, so it belongs to this Mac, not to the
+                // page of a machine it may not be connected to.
+                if machine.isLocal { DirectSSHCard() }
                 resourcesSection
                 cpuJobsSection
                 temperaturesSection
