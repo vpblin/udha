@@ -64,6 +64,8 @@ struct SlackRawMessage: Decodable, Sendable {
     let botId: String?
     let text: String?
     let threadTs: String?
+    let replyCount: Int?
+    let latestReply: String?
 }
 
 struct SlackHistoryResponse: Decodable, Sendable {

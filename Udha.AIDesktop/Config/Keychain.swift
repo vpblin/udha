@@ -10,6 +10,9 @@ enum KeychainKey: String {
     case mobileBridgeRefreshToken = "mobile_bridge_refresh_token"
     case mobileBridgeExpiresAt = "mobile_bridge_expires_at"
     case mobileBridgeInstanceID = "mobile_bridge_instance_id"
+    case linearAPIKey = "linear_api_key"
+    case todoistAPIToken = "todoist_api_token"
+    case togglAPIToken = "toggl_api_token"
     case anthropicAPIKey = "anthropic_api_key"
 }
 

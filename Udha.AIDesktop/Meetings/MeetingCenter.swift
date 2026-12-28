@@ -44,6 +44,9 @@ final class LiveMeeting {
 @MainActor
 @Observable
 final class MeetingCenter {
+    private var pendingRecovery: Task<Void,Never>?
+    private var rejectedChunks: Set<URL> = []
+    private(set) var recoveredRevision = 0
     let store: MeetingStore
     private let claude: ClaudeClient
     private let config: ConfigStore
@@ -79,6 +82,11 @@ final class MeetingCenter {
 
     func start(mode: MeetingMode) async {
         guard live == nil else { return }
+        guard config.config.meetings.useUdhaRecorder else {
+            // Meetily is the recorder (Settings → Meetings): bring it up instead.
+            MeetilyStore.openMeetily()
+            return
+        }
         var meeting = store.create(mode: mode)
         if config.config.meetings.useCalendarTitles {
             // First recording ever: this is where the calendar prompt fires.
@@ -176,6 +184,9 @@ final class MeetingCenter {
         }
         if let first = store.meetings.first(where: { $0.id == meeting.id }) { pieces[0] = first }
         for piece in pieces {
+            // Notes wait for the whole transcript: recovery writes them once
+            // the saved chunks are done.
+            guard PendingChunk.files(store.folderURL(for: piece)).isEmpty else { continue }
             Task { await self.finalize(piece) }
         }
     }
@@ -404,7 +415,8 @@ final class MeetingCenter {
         let duration = current.durationSeconds ?? 0
         if segments.count < 5 || duration < 60 {
             // Empty/short meeting: nothing to summarize; don't burn a call.
-            current.finalized = true
+            // Unless audio is still waiting to be transcribed.
+            current.finalized = PendingChunk.files(store.folderURL(for: current)).isEmpty
             store.save(current)
             return
         }
@@ -512,5 +524,123 @@ final class MeetingCenter {
             )
             return payload
         }
+    }
+}
+
+/// Audio of one chunk that has not been transcribed yet, kept in the meeting's
+/// folder.
+nonisolated struct PendingChunk: Codable, Sendable {
+    let stream: String
+    let start: Double
+    let duration: Double
+    let pcm: Data
+
+    private static func url(stream: String, start: Double, folder: URL) -> URL {
+        folder.appendingPathComponent(".udha-pending/\(stream)-\(start.bitPattern).chunk")
+    }
+
+    static func stage(_ chunk: AudioChunk, folder: URL) throws {
+        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent(".udha-pending"),
+                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(Self(stream: chunk.source.rawValue, start: chunk.startOffset, duration: chunk.duration, pcm: chunk.pcm))
+            .write(to: url(stream: chunk.source.rawValue, start: chunk.startOffset, folder: folder), options: .atomic)
+    }
+
+    static func remove(_ chunk: AudioChunk, folder: URL) {
+        try? FileManager.default.removeItem(at: url(stream: chunk.source.rawValue, start: chunk.startOffset, folder: folder))
+    }
+
+    /// Moves the chunks from `cut` on to another meeting, their times changed by `shift`.
+    static func move(from source: URL, to target: URL, startingAt cut: Double = 0, shift: Double) throws {
+        guard FileManager.default.fileExists(atPath: target.path) else { throw CocoaError(.fileNoSuchFile) }
+        for file in files(source) {
+            guard var chunk = load(file), chunk.startOffset >= cut else { continue }
+            chunk.startOffset = max(0, chunk.startOffset + shift)
+            try stage(chunk, folder: target)
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
+    static func files(_ folder: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent(".udha-pending"), includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "chunk" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    static func load(_ file: URL) -> AudioChunk? {
+        guard let saved = try? PropertyListDecoder().decode(Self.self, from: Data(contentsOf: file)),
+              let source = TranscriptSource(rawValue: saved.stream) else { return nil }
+        return AudioChunk(source: source, startOffset: saved.start, duration: saved.duration, pcm: saved.pcm, peakRMSPercent: 100)
+    }
+}
+
+extension MeetingCenter {
+    /// Retries chunks left over from ended meetings, while nothing is recording.
+    func startPendingRecovery() {
+        guard pendingRecovery == nil else { return }
+        pendingRecovery = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard let self else { return }
+                for meeting in self.store.meetings where meeting.endedAt != nil {
+                    // One failure means the service is unavailable: wait for the next round.
+                    guard self.live == nil, await self.recoverPending(meeting) else { break }
+                }
+            }
+        }
+    }
+
+    /// False when the service is unavailable and the rest should wait.
+    private func recoverPending(_ meeting: Meeting) async -> Bool {
+        let folder = store.folderURL(for: meeting)
+        let files = PendingChunk.files(folder).filter { !rejectedChunks.contains($0) }
+        // The live queue owns a running meeting's files. Don't add lines while notes are being written.
+        guard !files.isEmpty, live?.meeting.id != meeting.id, !finalizingIDs.contains(meeting.id) else { return true }
+        let stt = ElevenLabsSTTClient(keychain: keychain, config: config)
+        let settings = config.config.meetings
+        var added = false
+        defer { if added { recoveredRevision += 1 } }
+        for file in files {
+            guard let chunk = PendingChunk.load(file) else {
+                // Set aside, so the meeting doesn't wait for it forever.
+                Log.meeting.error("Unreadable saved chunk \(file.lastPathComponent)")
+                try? FileManager.default.moveItem(at: file, to: file.appendingPathExtension("unreadable"))
+                continue
+            }
+            let diarize = chunk.source == .system && settings.diarizeSystemAudio
+            do {
+                let result = try await stt.transcribe(wav: AudioPlayer.wrapAsWAV(chunk.pcm, sampleRate: 16000, channels: 1),
+                                                      diarize: diarize, languageCode: settings.languageCode.isEmpty ? nil : settings.languageCode)
+                // Deleted, split or already handled while this was running.
+                guard store.meetings.contains(where: { $0.id == meeting.id }), FileManager.default.fileExists(atPath: file.path) else { return true }
+                let segments = TranscriptionEngine.buildSegments(from: result, chunk: chunk, diarized: diarize)
+                if !segments.isEmpty {
+                    let writer = TranscriptJSONLWriter(meetingFolder: folder)
+                    writer.append(segments)
+                    writer.flushSync()
+                    added = true
+                }
+                try? FileManager.default.removeItem(at: file)
+            } catch ElevenLabsError.httpError(let code, _) where [400, 413, 422].contains(code) {
+                // The server refuses this chunk, not every one. Try it again next launch.
+                Log.meeting.error("Saved chunk refused (HTTP \(code)): \(file.lastPathComponent)")
+                rejectedChunks.insert(file)
+            } catch {
+                Log.meeting.error("Saved chunk still waiting: \(error.localizedDescription)")
+                return false
+            }
+        }
+        guard var current = store.meetings.first(where: { $0.id == meeting.id }) else { return true }
+        if current.summary.isEmpty, added || !current.finalized {
+            await finalize(current)
+        } else if added {
+            // The notes were written without these lines: show "Needs summary".
+            current.finalized = false
+            store.save(current)
+        }
+        return true
     }
 }

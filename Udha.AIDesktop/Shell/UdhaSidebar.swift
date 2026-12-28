@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
-/// The left of the window: a 194pt nav sidebar over vibrancy — six sections
+/// The left of the window: a 194pt nav sidebar over vibrancy — sections
 /// with icons and badges, the palette button, Lock and Settings — and beside
 /// it the 320pt list column for whichever section is active: the sessions
 /// board, or a list of meetings / agents / threads / videos / machines.
@@ -17,7 +17,7 @@ struct UdhaSidebar: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let hidden = core.config.config.hideSessionList
+        let hidden = core.config.config.hideSessionList || shell.section == .planner || shell.section == .brain || shell.section == .connections || shell.section == .memory || shell.section == .rules || shell.section == .tokenSaver || shell.section == .workflow
         return HStack(spacing: 0) {
             navRail
             VRule()
@@ -34,10 +34,16 @@ struct UdhaSidebar: View {
 
     // MARK: - Nav rail
 
-    /// Six sections, each with an icon and what it is doing. The active one is
+    /// Each section has an icon and can show its current status. The active one is
     /// the accent; the rest slide right a touch on hover.
     private var navRail: some View {
         VStack(spacing: 2) {
+            navRow(.brain, badge: nil)
+            navRow(.memory, badge: nil)
+            navRow(.rules, badge: core.rules.unsaved.isEmpty ? nil : "\(core.rules.unsaved.count)")
+            navRow(.workflow, badge: nil)
+            navRow(.tokenSaver, badge: nil)
+            navRow(.connections, badge: nil)
             navRow(.sessions, badge: sessionsBadge)
             navRow(.machines, badge: machinesBadge)
             navRow(.meetings, badge: core.meetings.live != nil ? "REC" : nil)
@@ -45,6 +51,7 @@ struct UdhaSidebar: View {
             navRow(.inbox, badge: core.slack.inbox.unreadCount > 0 ? "\(core.slack.inbox.unreadCount)" : nil)
             navRow(.videos, badge: videosBadge)
             navRow(.time, badge: core.time.week.map { UdhaFormat.hours($0.minutes) })
+            navRow(.planner, badge: nil)
             navRow(.usage, badge: usageBadge)
 
             Spacer(minLength: 0)
@@ -107,7 +114,9 @@ struct UdhaSidebar: View {
         // clicking again brings it back — the control that names the list is
         // the one that hides it, and it costs no new chrome.
         return NavRowButton(active: active) {
-            if active {
+            if section == .planner || section == .brain || section == .connections || section == .memory || section == .rules || section == .tokenSaver || section == .workflow {
+                shell.go(section)
+            } else if active {
                 core.config.mutate { $0.hideSessionList = !hidden }
             } else {
                 // Switching sections always shows the list: arriving somewhere
@@ -218,7 +227,7 @@ struct UdhaSidebar: View {
                         case .machines: machinesList
                         case .time:     weeksList
                         case .usage:    usagePeopleList
-                        case .sessions: EmptyView()
+                        case .sessions, .planner, .brain, .memory, .rules, .workflow, .tokenSaver, .connections: EmptyView()
                         }
                     }
                     .padding(.horizontal, 10)
@@ -257,14 +266,15 @@ struct UdhaSidebar: View {
 
     private var sectionHint: String {
         switch shell.section {
-        case .sessions: return ""
+        case .sessions, .planner, .brain, .memory, .rules, .workflow, .tokenSaver, .connections: return ""
         case .meetings:
+            if !core.config.config.meetings.useUdhaRecorder { return "\(core.meetily.meetings.count) in Meetily" }
             if core.meetings.live != nil { return "Recording now" }
             return "\(core.meetings.store.meetings.count) recorded"
         case .agents:   return "\(core.agents.agents.count) reusable prompts"
         case .inbox:    return core.slack.inbox.unreadCount > 0
             ? "\(core.slack.inbox.unreadCount) unread"
-            : "\(core.slack.inbox.threads.count) threads"
+            : "\(core.slack.inbox.conversations.count) threads"
         case .videos:   return "\(core.recordings.store.recordings.count) recordings"
         case .machines: return "This Mac and every box running udha-agent"
         case .time:     return "Hours by client"
@@ -281,6 +291,7 @@ struct UdhaSidebar: View {
         case .inbox:    return "Filter threads…"
         case .videos:   return "Filter recordings…"
         case .time:     return "Filter weeks…"
+        case .planner, .brain, .memory, .rules, .workflow, .tokenSaver, .connections: return ""
         case .usage:    return "Filter people…"
         }
     }
@@ -302,6 +313,15 @@ struct UdhaSidebar: View {
     @ViewBuilder
     private var listActions: some View {
         switch shell.section {
+        case .meetings where !core.config.config.meetings.useUdhaRecorder:
+            VStack(spacing: 6) {
+                listActionButton("Record in Meetily", icon: "record.circle", kind: .primary) {
+                    MeetilyStore.openMeetily()
+                }
+                listActionButton("Refresh list", icon: "arrow.clockwise", kind: .ghost) {
+                    Task { await core.meetily.refresh() }
+                }
+            }
         case .meetings:
             VStack(spacing: 6) {
                 listActionButton("Record meeting", icon: "record.circle", kind: .primary,
@@ -330,7 +350,7 @@ struct UdhaSidebar: View {
                              disabled: core.recordings.isRecording) {
                 shell.recordTargetOpen = true
             }
-        case .inbox, .machines, .sessions, .time, .usage:
+        case .inbox, .machines, .sessions, .time, .planner, .usage, .brain, .memory, .rules, .workflow, .tokenSaver, .connections:
             EmptyView()
         }
     }
@@ -776,6 +796,60 @@ struct UdhaSidebar: View {
 
     @ViewBuilder
     private var meetingsList: some View {
+        if !core.config.config.meetings.useUdhaRecorder {
+            meetilyList
+        } else {
+            udhaMeetingsList
+            Divider()
+            Text("Meetily archive").font(.caption.bold()).foregroundStyle(.secondary)
+                .task { await core.meetily.refresh() }
+            meetilyList
+        }
+    }
+
+    @ViewBuilder
+    private var meetilyList: some View {
+        let q = meetingQuery.trimmingCharacters(in: .whitespaces).lowercased()
+        let rows = core.meetily.meetings.filter {
+            q.isEmpty || $0.title.lowercased().contains(q) || ($0.summaryMarkdown?.lowercased().contains(q) ?? false)
+        }
+        ForEach(rows) { m in
+            SidebarRow(selected: (shell.browsingArchive || !core.config.config.meetings.useUdhaRecorder) && core.meetily.selected?.id == m.id, onTap: { shell.showingLive = false; shell.browsingArchive = true; core.meetily.selectedID = m.id }) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        if m.summaryMarkdown == nil {
+                            UdhaTag(m.summaryStatus == nil ? "No summary" : (m.summaryStatus ?? "").capitalized,
+                                    fg: UdhaTheme.warnInk, bg: UdhaTheme.warnTint)
+                        }
+                        Text(m.title)
+                            .font(UdhaTheme.text(12.5, .semibold))
+                            .foregroundStyle(UdhaTheme.label)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Mono(UdhaFormat.shortWhen(m.createdAt), size: 10.5, color: UdhaTheme.tertiary)
+                    }
+                    if m.seconds > 0 {
+                        Text(UdhaFormat.elapsed(m.seconds))
+                            .font(UdhaTheme.text(11, .medium))
+                            .foregroundStyle(UdhaTheme.secondary)
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(m.title)
+        }
+        if rows.isEmpty {
+            Text(core.meetily.loadError ?? (q.isEmpty ? "No Meetily meetings yet" : "No meeting matches “\(meetingQuery)”"))
+                .font(UdhaTheme.text(11.5, .regular))
+                .foregroundStyle(UdhaTheme.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var udhaMeetingsList: some View {
         if let live = core.meetings.live {
             liveRow(live)
         }
@@ -832,7 +906,7 @@ struct UdhaSidebar: View {
     }
 
     private func meetingRow(_ meeting: Meeting) -> some View {
-        let selected = !shell.showingLive && shell.selectedMeetingID == meeting.id
+        let selected = !shell.browsingArchive && !shell.showingLive && shell.selectedMeetingID == meeting.id
         let tag: (String, Color, Color)? = {
             if meeting.endedAt != nil && !meeting.finalized {
                 return ("Needs summary", UdhaTheme.warnInk, UdhaTheme.warnTint)
@@ -848,6 +922,7 @@ struct UdhaSidebar: View {
             selected: selected,
             onTap: {
                 shell.showingLive = false
+                shell.browsingArchive = false
                 shell.selectedMeetingID = meeting.id
                 shell.meetingTab = .notes
             }
@@ -922,9 +997,15 @@ struct UdhaSidebar: View {
 
     @ViewBuilder
     private var inboxList: some View {
+        ForEach(core.config.config.slack.workspaces.filter(\.enabled)) { workspace in
+            if core.slack.status[workspace.id] == .tokenMissing || core.slack.inbox.directoryErrors[workspace.id] != nil {
+                Button("Reconnect " + workspace.teamName) { shell.openSettings(section: "slack") }
+                    .help(core.slack.inbox.directoryErrors[workspace.id] ?? "Workspace token is missing.")
+            }
+        }
         if core.config.config.slack.workspaces.isEmpty {
             emptyInbox
-        } else if core.slack.inbox.threads.isEmpty {
+        } else if core.slack.inbox.conversations.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Nothing yet")
                     .font(UdhaTheme.text(13, .semibold))
@@ -935,7 +1016,7 @@ struct UdhaSidebar: View {
             }
             .padding(9)
         } else {
-            let rows = core.slack.inbox.threads.filter { matches([$0.label, $0.preview, $0.where_]) }
+            let rows = core.slack.inbox.conversations.filter { matches([$0.label, $0.preview, $0.where_]) }
             ForEach(rows) { thread in
                 threadRow(thread)
             }
@@ -978,7 +1059,7 @@ struct UdhaSidebar: View {
                         .foregroundStyle(UdhaTheme.label)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Mono(UdhaFormat.shortWhen(thread.lastActivity), size: 10.5, color: UdhaTheme.tertiary)
+                    if !thread.messages.isEmpty { Mono(UdhaFormat.shortWhen(thread.lastActivity), size: 10.5, color: UdhaTheme.tertiary) }
                 }
                 Text(thread.preview)
                     .font(UdhaTheme.text(11, .regular))
@@ -1058,6 +1139,13 @@ extension UdhaSection {
         case .sessions: return "terminal"
         case .machines: return "server.rack"
         case .time:     return "clock"
+        case .planner:  return "checklist"
+        case .brain:    return "brain"
+        case .memory: return "books.vertical"
+        case .rules: return "list.bullet.rectangle"
+        case .workflow: return "checklist.checked"
+        case .tokenSaver: return "gauge.with.dots.needle.50percent"
+        case .connections: return "link"
         case .usage:    return "person.2"
         case .meetings: return "video"
         case .agents:   return "cpu"

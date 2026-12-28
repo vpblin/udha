@@ -63,6 +63,50 @@ final class SlackInbox {
     /// Newest activity first.
     private(set) var threads: [SlackThread] = []
 
+    private var directories: [String: [SlackThread]] = [:]
+    private(set) var directoryErrors: [String: String] = [:]
+
+    var conversations: [SlackThread] {
+        let cached = Set(threads.map(\.id))
+        return threads + directories.values.flatMap { $0 }.filter { !cached.contains($0.id) }
+            .sorted { ($0.workspaceName, $0.label, $0.id) < ($1.workspaceName, $1.label, $1.id) }
+    }
+
+    func updateDirectory(_ rows: [SlackConversation]?, workspace: SlackWorkspaceRecord, error: String?) {
+        if directoryErrors[workspace.id] != error { directoryErrors[workspace.id] = error }
+        guard let rows else { return }
+        var seen = Set<String>()
+        let channels = rows.compactMap { row -> SlackThread? in
+            guard row.isArchived != true, row.isIm != true, row.isMpim != true,
+                  let name = row.name, seen.insert(row.id).inserted else { return nil }
+            let kind: SlackConversationKind = row.isPrivate == true || row.isGroup == true ? .privateGroup : .channel
+            return SlackThread(id: workspace.id + "/" + row.id, workspaceID: workspace.id,
+                               workspaceName: workspace.teamName, workspaceDomain: workspace.teamDomain,
+                               channelID: row.id, label: "#" + name, kindRaw: kind.rawValue, lastActivity: .distantPast)
+        }
+        if directories[workspace.id] != channels { directories[workspace.id] = channels }
+    }
+
+    func clearDirectory(for workspace: String) {
+        directories[workspace] = nil
+        directoryErrors[workspace] = nil
+    }
+
+    func mergeHistory(_ messages: [SlackInboxMessage], into channel: SlackThread) {
+        guard !messages.isEmpty else { return }
+        let index = threads.firstIndex { $0.id == channel.id }
+        var thread = index.map { threads[$0] } ?? channel
+        var seen = Set(thread.messages.map(\.ts))
+        thread.messages += messages.filter { seen.insert($0.ts).inserted }
+        thread.messages = Array(thread.messages.sorted { $0.ts < $1.ts }.suffix(maxMessagesPerThread))
+        if let latest = thread.messages.last { thread.lastActivity = latest.at }
+        if let index { threads.remove(at: index) }
+        threads.append(thread)
+        threads.sort { $0.lastActivity > $1.lastActivity }
+        trim()
+        scheduleSave()
+    }
+
     private let maxThreads = 60
     private let maxMessagesPerThread = 60
 

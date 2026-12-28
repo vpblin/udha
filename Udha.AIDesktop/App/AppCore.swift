@@ -26,6 +26,9 @@ final class AppCore {
     let meetingCalendar: MeetingCalendar
     let meetings: MeetingCenter
     let time: TimeTracker
+    let planner = PlannerStore()
+    let brain = BrainStore()
+    let meetily = MeetilyStore()
     let meetingAutoDetector: MeetingAutoDetector
     let screenRecordingAccess: ScreenRecordingAccess
     let cameraAccess: CameraAccess
@@ -142,6 +145,7 @@ final class AppCore {
         self.meetings = meetings
         meetingStore.load()
         self.time = TimeTracker(config: config, meetings: meetings, remoteHosts: remoteHosts)
+        self.time.togglToken = { [keychain] in keychain.get(.togglAPIToken) }
         // Reading the grant is not a prompt. If Calendar is already allowed,
         // name whatever recordings still carry a placeholder title.
         MeetingCalendar.ignored = Set(config.config.meetings.ignoredCalendars)
@@ -203,6 +207,8 @@ final class AppCore {
     /// at launch and right after a bridge sign-in, since the app is often
     /// launched signed-out and the tokens arrive later.
     func ensureRemoteDiscovery() {
+        // Not gated on `mobileBridge.enabled`: that flag is about this Mac being
+        // driven from a phone, while discovery only looks for other machines.
         guard mobileBridgeAuth0.hasCachedTokens else { return }
         // Auto-connect every host the relay reports — at launch and as each
         // one comes online — so every machine's sessions show without a
@@ -344,6 +350,10 @@ final class AppCore {
         Log.bridge.info("host disconnected ← \(name)")
     }
 
+    let tokenMonitor = TokenMonitor()
+    let workflows = WorkflowService()
+    let rules = RulesEditor()
+
     func start() {
         AudioPlayer.shared.start()
         time.start()
@@ -405,8 +415,11 @@ final class AppCore {
         }
 
         sessionManager.restoreSessions()
+        tokenMonitor.start(config)
+        workflows.start(self)
         slack.start()
         meetingAutoDetector.start(center: meetings)
+        meetings.startPendingRecovery()
     }
 
     func shutdown() {
@@ -428,6 +441,8 @@ final class AppCore {
         // by process death is how you end up with orphaned clients holding a
         // tmux window at the wrong size on the next attach.
         embeddedTerminals.closeAll()
+        workflows.stop()
+        tokenMonitor.stop()
         sessionManager.shutdownAll()
         awake.shutdown()
         config.save()

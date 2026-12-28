@@ -59,6 +59,15 @@ struct UdhaCommandRegistry {
                 shell.go(.time)
             },
             UdhaCommand(
+                id: "planner-open",
+                group: "Planner",
+                label: "Open Planner",
+                hint: "Daily and weekly tasks",
+                icon: "checklist"
+            ) {
+                shell.go(.planner)
+            },
+            UdhaCommand(
                 id: "machines-open",
                 group: "Machines",
                 label: "Show machines",

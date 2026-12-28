@@ -11,17 +11,16 @@ import Foundation
 /// or straight to the box.
 enum AttachmentStaging {
 
-    /// Same `/tmp/udha` tree the logs and the status sidecar already use, and
-    /// the same path on the box — so a remote session reads the file at the
-    /// address the Mac staged it under.
-    static let directory = "/tmp/udha/attachments"
+    /// In the same private folder as the logs and the status sidecar. A copy for
+    /// another machine goes to that folder in the remote user's own home.
+    static let directory = ClaudeStatusSidecar.scratchDirectory.appendingPathComponent("attachments").path
 
     static var dirURL: URL { URL(fileURLWithPath: directory, isDirectory: true) }
 
     /// The biggest attachment a client may stage. A screenshot that has been
     /// downscaled and JPEG'd is a few hundred KB; anything past this is either
     /// a mistake or an original the sender forgot to shrink, and writing it
-    /// costs the same `/tmp` a dozen sessions share.
+    /// fills the folder a dozen sessions share.
     static let maximumBytes = 8 * 1024 * 1024
 
     // MARK: - Writing
@@ -75,8 +74,8 @@ enum AttachmentStaging {
         return known.contains(suffix) ? suffix : "png"
     }
 
-    /// Drop staged files older than a day. macOS prunes `/tmp` eventually, but
-    /// not before a week of screenshots has piled up in there.
+    /// Drop staged files older than a day. Nothing else cleans this folder, so
+    /// screenshots would pile up in there.
     static func prune() {
         let cutoff = Date().addingTimeInterval(-86_400)
         let keys: [URLResourceKey] = [.contentModificationDateKey]
@@ -97,8 +96,11 @@ enum AttachmentStaging {
     /// rather than leave it saying "copying…" with Send disabled behind it.
     static func upload(_ url: URL, to host: String) async throws -> String {
         let ssh = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-        _ = try await run("/usr/bin/ssh", ssh + [host, "mkdir", "-p", directory])
-        let remote = "\(directory)/\(url.lastPathComponent)"
+        let remoteDirectory = try await run("/usr/bin/ssh", ssh + [host,
+            "umask 077; d=\"$HOME/.udha/runtime/attachments\"; mkdir -p \"$d\" && printf %s \"$d\""])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard remoteDirectory.hasPrefix("/"), !remoteDirectory.contains("\n") else { throw error("Invalid attachment directory") }
+        let remote = remoteDirectory + "/" + url.lastPathComponent
         _ = try await run("/usr/bin/scp", ssh + ["-q", url.path, "\(host):\(remote)"])
         return remote
     }

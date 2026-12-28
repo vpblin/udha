@@ -55,6 +55,21 @@ final class MeetingStore {
         sweepCrashedMeetings()
     }
 
+    // Only read a completed export from the local library. A notification never
+    // supplies a path or metadata, and pending edits to other meetings stay intact.
+    func importMeet(_ name: String, from library: URL? = nil) {
+        guard name.wholeMatch(of: #/meet-[a-f0-9]{32}/#) != nil,
+              !meetings.contains(where: { $0.folderName == name }) else { return }
+        let root = (library ?? directoryURL).resolvingSymlinksInPath()
+        let file = root.appendingPathComponent(name).appendingPathComponent("meeting.json")
+        guard file.resolvingSymlinksInPath().path == file.path,
+              let data = try? Data(contentsOf: file),
+              let call = try? Self.jsonDecoder.decode(Meeting.self, from: data),
+              call.folderName == name, call.endedAt != nil,
+              !meetings.contains(where: { $0.id == call.id }) else { return }
+        meetings.insert(call, at: meetings.firstIndex { $0.createdAt < call.createdAt } ?? meetings.count)
+    }
+
     func reload() {
         let fm = FileManager.default
         let folders = (try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil))?
@@ -175,7 +190,8 @@ final class MeetingStore {
             s.endTime = max(s.startTime, seg.endTime - offset)
             return s
         }
-        guard !tail.isEmpty else { return nil }
+        let waiting = PendingChunk.files(sourceFolder).contains { (PendingChunk.load($0)?.startOffset ?? 0) >= offset }
+        guard !tail.isEmpty || waiting else { return nil }
 
         // Wall-clock for the cut. Pauses are excised from the timeline, so
         // this is the earliest the second meeting can have started — close
@@ -205,6 +221,8 @@ final class MeetingStore {
             return nil
         }
         TranscriptJSONLWriter.rewrite(tail, meetingFolder: secondFolder)
+        do { try PendingChunk.move(from: sourceFolder, to: secondFolder, startingAt: offset, shift: -offset) }
+        catch { Log.meeting.error("MeetingStore: some waiting audio stayed with \(meeting.folderName): \(error.localizedDescription)") }
         let notes = loadUserNotes(for: meeting)
         if !notes.isEmpty {
             try? notes.write(to: secondFolder.appendingPathComponent("notes-user.md"), atomically: true, encoding: .utf8)
@@ -256,6 +274,8 @@ final class MeetingStore {
             let n = loadUserNotes(for: part).trimmingCharacters(in: .whitespacesAndNewlines)
             if !n.isEmpty { notes.append(n) }
             if part.id != base.id {
+                do { try PendingChunk.move(from: folderURL(for: part), to: baseFolder, shift: start) }
+                catch { Log.meeting.error("MeetingStore: waiting audio of \(part.folderName) was not kept: \(error.localizedDescription)") }
                 for (language, table) in loadTranslations(for: part) {
                     translations[language, default: [:]].merge(table) { mine, _ in mine }
                 }

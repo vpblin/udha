@@ -701,6 +701,7 @@ struct MeetingDetailPane: View {
         }
         .udhaScroll()
         .onAppear(perform: reload)
+        .onChange(of:core.meetings.recoveredRevision) { _,_ in reload() }
         .onChange(of: meeting.id) { _, _ in reload() }
         .onChange(of: meeting.finalized) { _, _ in reload() }
         .confirmationDialog(
@@ -891,6 +892,9 @@ struct MeetingDetailPane: View {
 
     private var notesTab: some View {
         VStack(alignment: .leading, spacing: UdhaTheme.cardGap) {
+            if !PendingChunk.files(core.meetings.store.folderURL(for:meeting)).isEmpty {
+                Label("Saved audio is waiting for transcription. Retrying automatically.",systemImage:"arrow.triangle.2.circlepath").font(.caption)
+            }
             if !meeting.summary.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Summary").font(UdhaTheme.text(13, .semibold)).foregroundStyle(UdhaTheme.label)

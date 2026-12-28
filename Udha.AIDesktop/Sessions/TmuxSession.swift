@@ -198,7 +198,7 @@ final class TmuxSession: @unchecked Sendable {
         self.env = env
         self.sidecarSettingsPath = sidecarSettingsPath
         self.tmuxName = Self.tmuxName(id: id, label: label)
-        self.logPath = URL(fileURLWithPath: "/tmp/udha/\(tmuxName).log")
+        self.logPath = ClaudeStatusSidecar.scratchDirectory.appendingPathComponent("\(tmuxName).log")
         self.directory = directory
         self.command = command
         self.args = args
@@ -209,9 +209,11 @@ final class TmuxSession: @unchecked Sendable {
             throw TmuxError.tmuxNotFound
         }
 
+        try ClaudeStatusSidecar.prepareScratch()
+        // tmux falls back to the shared default when this folder is missing.
         try FileManager.default.createDirectory(
-            at: logPath.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+            at: Self.innerTmuxDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
 
         let alreadyRunning = isAlive()
@@ -236,7 +238,7 @@ final class TmuxSession: @unchecked Sendable {
             Log.pty.info("tmux session \(self.tmuxName) created")
         }
 
-        try runTmux(args: ["pipe-pane", "-o", "-t", tmuxName, "cat >> \(logPath.path)"])
+        try runTmux(args: ["pipe-pane", "-o", "-t", tmuxName, "umask 077; cat >> \(shellEscape(logPath.path))"])
 
         if !alreadyRunning {
             openInTerminal()
@@ -257,13 +259,23 @@ final class TmuxSession: @unchecked Sendable {
         startSnapshotPolling()
     }
 
+    /// Where tmux commands run *inside* a session keep their server. Every
+    /// session shares one server with Udha, and tmux hands each pane its address
+    /// in `TMUX`: a script's `tmux kill-server` in one session ended them all.
+    static let innerTmuxDirectory = ClaudeStatusSidecar.scratchDirectory
+        .appendingPathComponent("inner-tmux", isDirectory: true)
+
     /// The shell line tmux runs. Env vars go in front of the binary so they
     /// land in Claude's environment — and therefore in every hook subprocess it
     /// spawns, which is how the hook script knows which Udha session it belongs
     /// to.
-    private func launchCommand() -> String {
+    func launchCommand() -> String {
         // PATH first so a per-session override in `env` still wins.
-        var assignments: [String] = ["PATH=\(shellEscape(Self.loginPath))"]
+        var assignments: [String] = [
+            "PATH=\(shellEscape(Self.loginPath))",
+            "TMUX=''", "TMUX_PANE=''",
+            "TMUX_TMPDIR=\(shellEscape(Self.innerTmuxDirectory.path))",
+        ]
         if sidecarSettingsPath != nil {
             assignments.append("UDHA_SESSION_ID=\(shellEscape(id.uuidString.lowercased()))")
             assignments.append("UDHA_STATUS_DIR=\(shellEscape(ClaudeStatusSidecar.statusDirectory.path))")
@@ -506,7 +518,7 @@ final class TmuxSession: @unchecked Sendable {
     func sendPrompt(_ text: String) -> Bool {
         let bufferName = "udha-agent-\(id.uuidString.prefix(8).lowercased())"
         let promptURL = logPath.deletingLastPathComponent()
-            .appendingPathComponent("\(tmuxName).prompt")
+            .appendingPathComponent("\(bufferName).prompt")
         do {
             try text.write(to: promptURL, atomically: true, encoding: .utf8)
             try runTmux(args: ["load-buffer", "-b", bufferName, promptURL.path])
@@ -676,7 +688,7 @@ final class TmuxSession: @unchecked Sendable {
     /// breaks every path the classifier depends on:
     ///   - the GCD poll timer stops/coalesces and may not resume,
     ///   - the `tail -F` readability source goes stale,
-    ///   - /tmp pruning can delete the log file mid-sleep, so tmux's pipe-pane
+    ///   - cleanup can delete the log file mid-sleep, so tmux's pipe-pane
     ///     keeps writing to an orphaned inode that `tail` no longer sees.
     /// When all of these die, a session parked at a prompt is never
     /// re-classified, so its state silently freezes. Rebuild all three and fire
@@ -691,7 +703,7 @@ final class TmuxSession: @unchecked Sendable {
         outHandle = nil
         _ = try? runTmux(args: ["pipe-pane", "-t", tmuxName])               // stop stale pipe
         FileManager.default.createFile(atPath: logPath.path, contents: Data())
-        _ = try? runTmux(args: ["pipe-pane", "-o", "-t", tmuxName, "cat >> \(logPath.path)"])
+        _ = try? runTmux(args: ["pipe-pane", "-o", "-t", tmuxName, "umask 077; cat >> \(shellEscape(logPath.path))"])
         startTailing()
         // The sidecar follower is a `tail -F` too, so it goes stale the same
         // way — but only rebuild it for sessions that actually had one.
@@ -721,7 +733,14 @@ final class TmuxSession: @unchecked Sendable {
     func respawn(env newEnv: [String: String], args newArgs: [String]) throws {
         env = newEnv
         args = newArgs
+        let legacyFeed = ClaudeStatusSidecar.usesLegacyFeed(id)
         try runTmux(args: ["respawn-pane", "-k", "-t", tmuxName, "-c", directory, launchCommand()])
+        if legacyFeed {
+            // The new process writes to the current folder, so follow it there.
+            stopSidecarTailing()
+            ClaudeStatusSidecar.reset(for: id)
+            startSidecarTailing()
+        }
         Log.pty.info("tmux session \(self.tmuxName) respawned: \(command) \(newArgs.joined(separator: " "))")
     }
 
@@ -817,7 +836,7 @@ final class TmuxSession: @unchecked Sendable {
         return Set(
             outText.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+                .filter { $0.hasPrefix("udha-") }
         )
     }
 
@@ -980,7 +999,7 @@ final class TmuxSession: @unchecked Sendable {
     /// the Rust uutils rewrite, and its `-F` watches the *directory* of the
     /// file: every rewrite of any sibling — twenty Claude sessions each
     /// overwriting `<id>.status.json` a few times a second — wakes every
-    /// sidecar follower in `/tmp/udha/status`, which then re-opens and reads
+    /// sidecar follower in the status folder, which then re-opens and reads
     /// the neighbours' files end to end. Twenty followers at ~100% CPU each
     /// held the CPU at 86 °C. GNU tail ships beside it as
     /// `gnutail` and follows only its own file, so it is preferred wherever

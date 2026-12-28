@@ -3,12 +3,13 @@ import Foundation
 
 /// Hours worked, per client, for the Time section.
 ///
-/// Three inputs, all kept in `~/Library/Application Support/Udha.AI/Time/`
+/// Four inputs, all kept in `~/Library/Application Support/Udha.AI/Time/`
 /// so history outlives Claude's 30-day transcript cleanup and survives a box
 /// being off: the prompts typed on every machine (`prompts.jsonl`, this Mac's
 /// read from its transcripts, each box's asked for over the bridge), one line
-/// per active minute on this Mac (`activity-<yyyy-MM>.jsonl`), and the
-/// recorded meetings (read live from the meeting store).
+/// per active minute on this Mac (`activity-<yyyy-MM>.jsonl`), the time you
+/// add by hand (`manual.json`), and the recorded meetings (read live from the
+/// meeting store).
 @MainActor
 @Observable
 final class TimeTracker {
@@ -20,8 +21,19 @@ final class TimeTracker {
     func week(starting start: Date) -> TimeWeek? { weeks[start] }
     private(set) var isComputing = false
     private(set) var lastRefresh: Date?
+    /// Where hours come from: Udha's own rules, or Toggl once a token is set in Settings → Keys.
+    enum Source { case rules, toggl }
+    private(set) var source: Source = .rules
+    private(set) var togglError: String?
+    /// Reads the Toggl token from the Keychain (set by AppCore).
+    @ObservationIgnored var togglToken: () -> String? = { nil }
     /// Boxes whose agent can't report prompts yet (built before this feature).
     private(set) var hostsWithoutActivity: [String] = []
+    /// Time you added by hand (`manual.json`), in the order it was added.
+    private(set) var entries: [TimeEntry] = []
+    /// Set when `manual.json` is there but can't be read. Hand-added time
+    /// can't change until it's fixed, so the file is never overwritten.
+    private(set) var entriesError: String?
 
     @ObservationIgnored private let config: ConfigStore
     @ObservationIgnored private let meetings: MeetingCenter
@@ -32,6 +44,9 @@ final class TimeTracker {
     @ObservationIgnored private var sampler: Timer?
     @ObservationIgnored private var seenRemoteAt: [String: Date] = [:]
     @ObservationIgnored private var recount: Task<Void, Never>?
+    /// The latest count started for each week. Counts run in parallel, so an
+    /// older one can finish last; only the latest lands.
+    @ObservationIgnored private var latestCount: [Date: Int] = [:]
 
     private let directory: URL = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -45,6 +60,7 @@ final class TimeTracker {
         self.meetings = meetings
         self.remoteHosts = remoteHosts
         loadLog()
+        loadEntries()
     }
 
     func start() {
@@ -65,6 +81,15 @@ final class TimeTracker {
     /// Re-read every source and recompute `start`'s week. Asks each box for
     /// its prompts first and recomputes again when they arrive.
     func refresh(weekStarting start: Date) {
+        if let token = togglToken()?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            if source != .toggl { weeks = [:] }
+            source = .toggl
+            recount?.cancel()
+            refreshToggl(start, token: token)
+            return
+        }
+        if source != .rules { weeks = [:]; togglError = nil }
+        source = .rules
         let since = start.addingTimeInterval(-86_400)
         hostsWithoutActivity = []
         for host in remoteHosts.connectedHosts {
@@ -89,6 +114,26 @@ final class TimeTracker {
         }
     }
 
+    private func refreshToggl(_ start: Date, token: String) {
+        isComputing = true
+        let count = (latestCount[start] ?? 0) + 1
+        latestCount[start] = count
+        let end = Calendar.current.date(byAdding: .day, value: 7, to: start)!
+        let configured = config.config.timeTracking.clients
+        Task { @MainActor [weak self] in
+            do {
+                let data = try await TogglClient(token: token).week(from: start, to: end)
+                guard let self, self.latestCount[start] == count, self.source == .toggl else { return }
+                self.weeks[start] = TogglRollup.week(starting: start, data: data, configured: configured)
+                self.togglError = nil
+                self.lastRefresh = Date()
+            } catch {
+                self?.togglError = error.localizedDescription
+            }
+            self?.isComputing = false
+        }
+    }
+
     private func hasNewRemote() -> Bool {
         remoteHosts.connectedHosts.contains { host in
             guard let at = remoteHosts.client(for: host)?.hostPromptsAt else { return false }
@@ -99,6 +144,9 @@ final class TimeTracker {
     private func compute(_ start: Date) {
         absorbRemote()
         isComputing = true
+        let count = (latestCount[start] ?? 0) + 1
+        latestCount[start] = count
+        let entryRows = entries
         let scanner = scanner
         let since = start.addingTimeInterval(-86_400)
         let cfg = config.config.timeTracking
@@ -125,11 +173,11 @@ final class TimeTracker {
             }
             let all = known.union(local)
             let week = TimeRollup.week(starting: start, prompts: Array(all), meetings: meetingRows,
-                                       activity: activityRows, config: cfg)
+                                       entries: entryRows, activity: activityRows, config: cfg)
             await MainActor.run {
                 guard let self else { return }
                 self.persist(local)
-                self.weeks[start] = week
+                if self.latestCount[start] == count { self.weeks[start] = week }
                 self.isComputing = false
                 self.lastRefresh = Date()
             }
@@ -147,11 +195,49 @@ final class TimeTracker {
         persist(fresh)
     }
 
+    // MARK: - Hand-added time
+
+    private var entriesFile: URL { directory.appendingPathComponent("manual.json") }
+
+    /// What was added by hand in `start`'s week, earliest first.
+    func entries(inWeekStarting start: Date) -> [TimeEntry] {
+        let end = Calendar.current.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86_400)
+        return entries.filter { $0.end > start && $0.start < end }.sorted { $0.start < $1.start }
+    }
+
+    func addEntry(start: Date, end: Date, client: String, note: String) throws {
+        guard entriesError == nil else { throw TimeEntryError.unreadable }
+        let entry = try TimeEntry.validated(start: start, end: end, client: client, note: note, existing: entries)
+        try saveEntries(entries + [entry])
+        compute(Self.weekStart(containing: entry.start))
+    }
+
+    func deleteEntry(id: UUID) throws {
+        guard entriesError == nil else { throw TimeEntryError.unreadable }
+        guard let entry = entries.first(where: { $0.id == id }) else { return }
+        try saveEntries(entries.filter { $0.id != id })
+        compute(Self.weekStart(containing: entry.start))
+    }
+
+    private func saveEntries(_ updated: [TimeEntry]) throws {
+        try TimeEntryFile.save(updated, to: entriesFile)
+        entries = updated
+    }
+
+    private func loadEntries() {
+        do {
+            entries = try TimeEntryFile.load(from: entriesFile)
+        } catch {
+            entriesError = "Couldn’t read \(entriesFile.path), so hand-added time isn’t counted. Fix or move the file, then reopen Udha."
+        }
+    }
+
     // MARK: - Mac activity
 
     private func sampleMinute() {
         let cfg = config.config.timeTracking
-        guard cfg.captureMacActivity, SystemInputState.idleSeconds() < 90 else { return }
+        // With Toggl, hours come from Toggl: no need to record what's in front.
+        guard source != .toggl, cfg.captureMacActivity, SystemInputState.idleSeconds() < 90 else { return }
         let front = NSWorkspace.shared.frontmostApplication
         let name = front?.localizedName ?? "?"
         let bundle = front?.bundleIdentifier ?? ""
