@@ -117,7 +117,13 @@ struct UdhaNewSessionSheet: View {
                 // the picker is the binary the picker just chose.
                 if tool == nil {
                     field("Command") {
-                        UdhaField(placeholder: "npm run dev", text: $command, height: 28, mono: true)
+                        if isRemote {
+                            Text("Commands are available on This Mac. Choose an assistant for a remote session.")
+                        } else {
+                            UdhaField(placeholder: "npm run dev", text: $command, height: 28, mono: true)
+                            Text("Runs in zsh and leaves a shell open. Udha saves the command with this session. Keep secrets out of it.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -195,7 +201,7 @@ struct UdhaNewSessionSheet: View {
                     .udhaButton(.ghost, height: 28, hPadding: 12)
                 Button("Start") { start() }
                     .udhaButton(.primary, height: 28, hPadding: 16)
-                    .disabled(label.isEmpty || directory.isEmpty)
+                    .disabled(label.isEmpty || directory.isEmpty || launch == nil)
                     .keyboardShortcut(.return)
             }
             .padding(.horizontal, 18)
@@ -331,7 +337,25 @@ struct UdhaNewSessionSheet: View {
     /// The tool name sent to a host. Remote sessions used to always be Claude.
     private var chosenTool: String? { tool?.rawValue }
 
+    private var launch: (command: String, args: [String])? {
+        if let tool { return (tool.command, tool.args(permission: permissionRaw)) }
+        return Self.plainCommand(command, remote: isRemote)
+    }
+
+    // TmuxSession quotes each argument separately. Keep the entire script in one argument.
+    static func plainCommand(_ text: String, remote: Bool) -> (command: String, args: [String])? {
+        guard !remote, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !text.utf8.contains(0) else { return nil }
+        // A finished script would close tmux before Udha could attach. Pass the
+        // text positionally so even quotes and an explicit exit stay in the child.
+        // Ctrl-C reaches this wrapper as well as the script. Trap it with a no-op:
+        // ignoring it would be inherited, and Ctrl-C would stop nothing.
+        let run = #"trap : INT; /bin/zsh -c "$1"; printf '\nExit status %d\n' "$?"; exec /bin/zsh -i"#
+        return ("/bin/zsh", ["-c", run, "udha", text])
+    }
+
     private func start() {
+        guard let launch else { return }
         // The size is a habit, not a per-folder choice: open the next sheet on it.
         if tool == .claude, core.config.config.newSession.maxContextTokens ?? 0 != maxContext {
             let tokens = maxContext
@@ -361,8 +385,8 @@ struct UdhaNewSessionSheet: View {
         var cfg = SessionConfig(
             label: core.sessionManager.availableLabel(label),
             directory: directory,
-            command: command,
-            args: tool?.args(permission: permissionRaw) ?? []
+            command: launch.command,
+            args: launch.args
         )
         cfg.folderID = folderID
         if tool == .claude, maxContext > 0 { cfg.env[SessionConfig.maxContextEnvKey] = String(maxContext) }

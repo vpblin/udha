@@ -3,11 +3,15 @@ import Foundation
 /// Moved here when the voice feature was removed: this used to live beside the
 /// TTS client, and STT is now the only thing that speaks to ElevenLabs.
 enum ElevenLabsError: Error, LocalizedError {
+    case unsupportedTimings
+    case invalidEndpoint
     case noAPIKey
     case httpError(Int, String)
 
     var errorDescription: String? {
         switch self {
+        case .unsupportedTimings: return "Captions need word timings, which this transcription server doesn't return. Add an ElevenLabs key in Settings → Keys."
+        case .invalidEndpoint: return "Invalid transcription service address."
         case .noAPIKey: return "ElevenLabs API key not set"
         case .httpError(let code, let body): return "Speech-to-text HTTP \(code): \(body)"
         }
@@ -38,37 +42,54 @@ actor ElevenLabsSTTClient {
     private let config: ConfigStore
     private let session: URLSession
 
-    init(keychain: KeychainStore, config: ConfigStore) {
+    init(keychain: KeychainStore, config: ConfigStore, configuration: URLSessionConfiguration = .ephemeral) {
         self.keychain = keychain
         self.config = config
-        let cfg = URLSessionConfiguration.default
-        // Generous for the local Whisper server: a cold model load, or its CPU
-        // fallback when Ollama holds the GPU, can take minutes on a 10-minute
-        // recording chunk (2026-11-20: timed out at 120 s). The meeting engine
-        // retries with backoff, so a long wait never loses audio.
-        cfg.timeoutIntervalForRequest = 600
+        let cfg = configuration
+        cfg.timeoutIntervalForRequest = 600   // allow for a cold local model load
         cfg.timeoutIntervalForResource = 900
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: InboxNoRedirect(), delegateQueue: nil)
     }
 
     /// `wav` must be a complete WAV container (see AudioPlayer.wrapAsWAV).
-    func transcribe(wav: Data, diarize: Bool, languageCode: String?) async throws -> STTResult {
-        let (modelID, baseURL) = await MainActor.run {
-            (config.config.meetings.sttModelID, config.config.meetings.sttBaseURL)
+    /// `needsWordTimings`: the caller can't use text without per-word times
+    /// (video captions). Only Scribe returns them, so when meetings
+    /// use the other protocol these requests go to ElevenLabs, if a key is saved.
+    func transcribe(wav: Data, diarize: Bool, languageCode: String?,
+                    needsWordTimings: Bool = false, expectedDestination: Data? = nil) async throws -> STTResult {
+        let meetings = await MainActor.run { config.config.meetings }
+        let (modelID, baseURL, api) = try Self.route(meetings, needsWordTimings: needsWordTimings,
+                                                     hasElevenLabsKey: keychain.has(.elevenLabsAPIKey))
+        if let expectedDestination, expectedDestination != PendingChunk.destination(api: api, url: baseURL) {
+            throw ElevenLabsError.invalidEndpoint
         }
-        // ElevenLabs needs the API key; a local Whisper server ignores it.
-        let usesElevenLabs = baseURL.contains("elevenlabs.io")
-        let key = keychain.get(.elevenLabsAPIKey)
-        if usesElevenLabs, key == nil { throw ElevenLabsError.noAPIKey }
+        let openAIShape = api == "openai"
+        guard let base = URLComponents(string: baseURL), let host = base.host,
+              ["http","https"].contains(base.scheme?.lowercased() ?? ""), base.user == nil,
+              base.password == nil, base.query == nil, base.fragment == nil,
+              let endpoint = base.url else { throw ElevenLabsError.invalidEndpoint }
+        let usesElevenLabs = Self.isElevenLabs(base)
+        let key = usesElevenLabs && !openAIShape ? keychain.get(.elevenLabsAPIKey) : nil
+        if usesElevenLabs && !openAIShape && key == nil { throw ElevenLabsError.noAPIKey }
 
-        var fields: [(String, String)] = [
-            ("model_id", modelID),
-            ("diarize", diarize ? "true" : "false"),
-            ("timestamps_granularity", "word"),
-            ("tag_audio_events", "false"),
-        ]
-        if let languageCode, !languageCode.isEmpty {
-            fields.append(("language_code", languageCode))
+        var fields: [(String, String)]
+        if openAIShape {
+            // Text only: no word timings or speakers, so each chunk becomes one
+            // segment (TranscriptionEngine.buildSegments).
+            fields = [("model", modelID)]
+            if let languageCode, !languageCode.isEmpty {
+                fields.append(("language", languageCode))
+            }
+        } else {
+            fields = [
+                ("model_id", modelID),
+                ("diarize", diarize ? "true" : "false"),
+                ("timestamps_granularity", "word"),
+                ("tag_audio_events", "false"),
+            ]
+            if let languageCode, !languageCode.isEmpty {
+                fields.append(("language_code", languageCode))
+            }
         }
 
         let boundary = "udha-\(UUID().uuidString)"
@@ -80,10 +101,11 @@ actor ElevenLabsSTTClient {
         body.append(wav)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
-        let base = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        var req = URLRequest(url: URL(string: base + "/v1/speech-to-text")!)
+        let path = openAIShape ? "/v1/audio/transcriptions" : "/v1/speech-to-text"
+        var req = URLRequest(url: endpoint.appendingPathComponent(String(path.dropFirst())))
         req.httpMethod = "POST"
-        if let key { req.setValue(key, forHTTPHeaderField: "xi-api-key") }
+        // Never hand the ElevenLabs key to an Ollama endpoint.
+        if let key, !openAIShape { req.setValue(key, forHTTPHeaderField: "xi-api-key") }
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
@@ -93,6 +115,56 @@ actor ElevenLabsSTTClient {
             let bodyStr = String(data: data, encoding: .utf8) ?? ""
             throw ElevenLabsError.httpError(status, bodyStr)
         }
-        return try JSONDecoder().decode(STTResult.self, from: data)
+        var result = try JSONDecoder().decode(STTResult.self, from: data)
+        if openAIShape { result.text = Self.cleanLocalTranscript(result.text) }
+        return result
+    }
+
+    /// Which server a request goes to.
+    static func route(_ meetings: MeetingsConfig, needsWordTimings: Bool,
+                      hasElevenLabsKey: @autoclosure () -> Bool) throws -> (modelID: String, baseURL: String, api: String) {
+        guard needsWordTimings, meetings.sttAPI == "openai" else {
+            return (meetings.sttModelID, meetings.sttBaseURL, meetings.sttAPI)
+        }
+        guard hasElevenLabsKey() else { throw ElevenLabsError.unsupportedTimings }
+        return (MeetingsConfig.elevenLabsSTTModelID, MeetingsConfig.elevenLabsSTTBaseURL, "scribe")
+    }
+
+    /// The key goes only to ElevenLabs itself, regional hosts included, over https.
+    static func isElevenLabs(_ url: URLComponents) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return (host == "elevenlabs.io" || host.hasSuffix(".elevenlabs.io"))
+            && url.scheme?.lowercased() == "https" && (url.port ?? 443) == 443
+    }
+
+    /// English names of every ISO language ("English", "French", …), for
+    /// spotting a translation Gemma appended on its own line.
+    private static let languageNames: Set<String> = {
+        let en = Locale(identifier: "en")
+        return Set(Locale.LanguageCode.isoLanguageCodes.compactMap {
+            en.localizedString(forLanguageCode: $0.identifier)
+        })
+    }()
+
+    /// Gemma via Ollama pads a transcript with things nobody said: the whole
+    /// text a second time, a translation on its own line ("French: …"), or
+    /// one line repeated hundreds of times. Keep only what was said;
+    /// translation is a separate step. Single-line text is returned as is.
+    static func cleanLocalTranscript(_ text: String) -> String {
+        guard text.contains("\n") else { return text }
+        let lines = text.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var kept: [String] = []
+        for (i, line) in lines.enumerated() {
+            if i > 0, let colon = line.firstIndex(of: ":"),
+               languageNames.contains(String(line[..<colon])) {
+                break                                   // translation: drop it and what follows
+            }
+            if line == kept.last { continue }           // same line again
+            if i > 0, line == lines[0] { continue }     // the whole text echoed
+            kept.append(line)
+        }
+        return kept.joined(separator: "\n")
     }
 }

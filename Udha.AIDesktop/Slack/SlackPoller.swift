@@ -7,6 +7,7 @@ actor SlackPoller {
     let workspaceName: String
     let selfUserID: String
     private let client: SlackAPIClient
+    private let directory: @Sendable ([SlackConversation]?, String?) async -> Void
     private let handler: MessageHandler
 
     private var intervalSec: Int
@@ -27,6 +28,7 @@ actor SlackPoller {
         intervalSec: Int,
         includeChannels: Bool,
         announceAllInChannels: Bool,
+        directory: @escaping @Sendable ([SlackConversation]?, String?) async -> Void,
         handler: @escaping MessageHandler
     ) {
         self.workspaceID = workspaceID
@@ -36,6 +38,7 @@ actor SlackPoller {
         self.intervalSec = intervalSec
         self.includeChannels = includeChannels
         self.announceAllInChannels = announceAllInChannels
+        self.directory = directory
         self.handler = handler
     }
 
@@ -76,6 +79,7 @@ actor SlackPoller {
             }
             Log.slack.info("[\(workspaceName)] initialized cursors for \(lastTsByChannel.count) conversations")
         } catch {
+            await directory(nil, error.localizedDescription)
             Log.slack.error("[\(workspaceName)] initializeCursors: \(error.localizedDescription)")
         }
     }
@@ -124,6 +128,7 @@ actor SlackPoller {
                 await handler(batch)
             }
         } catch {
+            await directory(nil, error.localizedDescription)
             Log.slack.error("[\(workspaceName)] tick failed: \(error.localizedDescription)")
         }
     }
@@ -131,6 +136,7 @@ actor SlackPoller {
     private func fetchAllConversations() async throws -> [SlackConversation] {
         var all: [SlackConversation] = []
         var cursor: String? = nil
+        var seen = Set<String>()
         let types = ["im", "mpim", "public_channel", "private_channel"]
         repeat {
             let page = try await client.usersConversations(types: types, cursor: cursor)
@@ -139,7 +145,10 @@ actor SlackPoller {
             }
             all.append(contentsOf: page.channels ?? [])
             cursor = page.responseMetadata?.nextCursor
+            if let cursor, !cursor.isEmpty, !seen.insert(cursor).inserted { throw SlackAPIError.slack("Repeated channel list cursor") }
         } while !(cursor?.isEmpty ?? true)
+        try Task.checkCancellation()
+        await directory(all, nil)
         return all
     }
 

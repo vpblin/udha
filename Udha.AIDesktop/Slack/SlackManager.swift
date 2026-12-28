@@ -61,6 +61,7 @@ struct SlackFetchedMessage: Sendable {
 @Observable
 final class SlackManager {
     static let requiredReadScopes: Set<String> = [
+        "channels:read", "groups:read", "im:read", "mpim:read",
         "channels:history", "groups:history", "im:history", "mpim:history", "users:read",
     ]
     static let requiredSendScopes: Set<String> = [
@@ -113,6 +114,7 @@ final class SlackManager {
         let enabled = Set(config.config.slack.workspaces.filter(\.enabled).map(\.id))
         for id in pollers.keys where !enabled.contains(id) {
             if let p = pollers[id] { Task { await p.stop() } }
+            inbox.clearDirectory(for: id)
             pollers[id] = nil
             status[id] = .idle
         }
@@ -185,6 +187,7 @@ final class SlackManager {
         if let poller = pollers.removeValue(forKey: teamID) {
             Task { await poller.stop() }
         }
+        inbox.clearDirectory(for: teamID)
         status[teamID] = .idle
         if let ws = config.config.slack.workspaces.first(where: { $0.teamID == teamID }) {
             keychain.delete(account: ws.keychainAccount)
@@ -222,7 +225,14 @@ final class SlackManager {
             client: client,
             intervalSec: settings.pollIntervalSec,
             includeChannels: includeChannels,
-            announceAllInChannels: announceAll
+            announceAllInChannels: announceAll,
+            directory: { [weak self] rows, error in
+                await MainActor.run {
+                    guard !Task.isCancelled, let self,
+                          self.config.config.slack.workspaces.contains(where: { $0.id == ws.id && $0.enabled }) else { return }
+                    self.inbox.updateDirectory(rows, workspace: ws, error: error)
+                }
+            }
         ) { [weak self] batch in
             await self?.handleNewMessages(batch, workspaceID: id)
         }
@@ -261,6 +271,21 @@ final class SlackManager {
         return f.string(from: Date(timeIntervalSince1970: secs))
     }
 
+    /// Recent messages for a conversation opened from the channel list.
+    func loadHistory(_ channel: SlackThread) async throws {
+        guard let workspace = config.config.slack.workspaces.first(where: { $0.id == channel.workspaceID && $0.enabled }),
+              let token = keychain.get(account: workspace.keychainAccount) else { throw SlackSendError.tokenMissing(channel.workspaceName) }
+        let page = try await SlackAPIClient(token: token).conversationsHistory(channel: channel.channelID, oldest: nil)
+        guard page.ok else { throw SlackAPIError.slack(page.error ?? "Could not read channel history.") }
+        let messages = (page.messages ?? []).compactMap { message -> SlackInboxMessage? in
+            guard let text = message.text, !text.isEmpty, let seconds = Double(message.ts) else { return nil }
+            let outgoing = message.user == workspace.userID
+            return SlackInboxMessage(ts: message.ts, from: outgoing ? "You" : (message.user ?? message.botId ?? "Slack"),
+                                     text: text, at: Date(timeIntervalSince1970: seconds), outgoing: outgoing)
+        }
+        inbox.mergeHistory(messages, into: channel)
+    }
+
     /// Reply into a thread the Inbox is showing, and record the sent message
     /// so the conversation reads as a conversation.
     func reply(to thread: SlackThread, text: String, byVoice: Bool = false) async throws {
@@ -276,6 +301,10 @@ final class SlackManager {
         }
         guard resp.ok, let ts = resp.ts else {
             throw SlackSendError.api(resp.error ?? "chat.postMessage failed")
+        }
+        if inbox.thread(id: thread.id) == nil {
+            inbox.mergeHistory([SlackInboxMessage(ts: ts, from: "You", text: text, at: Date(), outgoing: true)], into: thread)
+            return
         }
         inbox.recordOutgoing(threadID: thread.id, text: text, ts: ts, byVoice: byVoice)
     }

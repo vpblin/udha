@@ -198,17 +198,17 @@ Run any HTTP transcription server that accepts an audio chunk and returns:
 { "text": "…", "words": [ { "text": "…", "start": 0.0, "end": 0.42 } ] }
 ```
 
-That is the shape the hosted default returns, and the client is written against it. A small FastAPI wrapper
+That is the shape ElevenLabs Scribe returns, and the client is written against it. A small FastAPI wrapper
 around `faster-whisper` with a `large-v3` model is the usual choice. Then set, in
 `~/Library/Application Support/Udha.AI/config.json`:
 
 ```json
-"meetings": { "sttBaseURL": "http://devbox:8770" }
+"meetings": { "sttAPI": "scribe", "sttBaseURL": "http://devbox:8770" }
 ```
 
 Notes from running this in anger:
 
-- Let the model **idle-unload** after ten minutes to give the VRAM back; the client's request timeout is 120s
+- Let the model **idle-unload** after ten minutes to give the VRAM back; the client's request timeout is 600s
   precisely so a cold reload is not cut off, and capture is independent of transcription, so chunks queue and
   nothing is lost while it warms.
 - A plain-HTTP local call needs `NSAllowsLocalNetworking` in `Info.plist` — already set.

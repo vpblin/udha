@@ -8,6 +8,7 @@ struct SessionsPane: View {
     let core: AppCore
     @Bindable var shell: UdhaShellModel
 
+    @State private var memorySession: SessionSnapshot?
     @State private var draft = ""
     /// Files dropped onto the pane, waiting to go out with the next message.
     @State private var attachments: [SessionAttachment] = []
@@ -65,6 +66,15 @@ struct SessionsPane: View {
             guard want, let snap = snapshot else { return }
             shell.renameSelectedSession = false
             beginRename(snap)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .projectLimit)) { event in
+            if let snap = snapshot, event.object as? UUID == snap.id, memorySession == nil { memorySession = snap }
+        }
+        .sheet(item: $memorySession) { snap in
+            ProjectMemoryPane(core: core, snap: snap, manage: { path in
+                shell.liveFolder = path
+                shell.go(.connections)
+            }) { shell.select(session: $0) }
         }
         .sheet(item: $pendingHandoff) { plan in
             SessionHandoffSheet(core: core, shell: shell, plan: plan) { pendingHandoff = nil }
@@ -160,16 +170,28 @@ struct SessionsPane: View {
         let controller = core.embeddedTerminals.controller(for: snap)
         return VStack(spacing: 0) {
             if case .ended(let why) = terminalStatus {
+                let stopped = snap.hostName == nil && (snap.state == .exited || snap.state == .crashed)
                 HStack(spacing: 12) {
                     Image(systemName: "bolt.slash")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(UdhaTheme.warnInk)
-                    Text(why)
+                    Text(stopped ? "This session has stopped." : why)
                         .font(UdhaTheme.text(12, .medium))
                         .foregroundStyle(UdhaTheme.label)
                     Spacer(minLength: 8)
-                    Button("Reattach") { controller.reattach() }
+                    if !stopped {
+                        Button("Reattach") { controller.reattach() }
+                            .udhaButton(.primary, height: 24, hPadding: 11)
+                    } else if snap.tool == .claude || snap.tool == .codex {
+                        Button("Resume") {
+                            if core.sessionManager.resumeSession(id: snap.id) {
+                                controller.reattach()
+                            } else {
+                                shell.say("Could not resume \(snap.label)")
+                            }
+                        }
                         .udhaButton(.primary, height: 24, hPadding: 11)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -287,6 +309,11 @@ struct SessionsPane: View {
                 }
                 .udhaButton(.primary, height: 26)
 
+                if snap.hostName == nil, snap.tool == .claude || snap.tool == .codex {
+                    Button { memorySession = snap } label: {
+                        Label("Memory", systemImage: "brain").labelStyle(.iconOnly)
+                    }.help("Project memory, connections and agent handoff")
+                }
                 Menu {
                     if snap.supportsAttentionEvents {
                         Button(snap.attentionState.notifyWhenDone ? "Cancel completion notification" : "Notify me when done") {

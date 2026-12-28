@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Udha Meet",
+  "version": "1.0.0",
+  "description": "Starts Udha Meet when you join a call. Sends captions and call status to the paired recorder on this Mac.",
+  "permissions": [
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8771/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

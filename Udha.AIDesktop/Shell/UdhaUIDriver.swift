@@ -46,7 +46,6 @@ struct UdhaUIDriver: ViewModifier {
         if Self.enabled {
             content.onReceive(DistributedNotificationCenter.default().publisher(for: Self.name)) { note in
                 guard let cmd = note.userInfo?["cmd"] as? String else { return }
-                Log.app.info("UIDriver: \(cmd)")
                 run(cmd)
             }
         } else {
@@ -191,19 +190,19 @@ struct UdhaUIDriver: ViewModifier {
             }
         case "calendar":
             // calendar:busy:<days> — writes the next N days' busy events to
-            // /tmp/udha/calendar-busy.tsv, for "when am I free?" from a script
+            // ~/.udha/runtime/calendar-busy.tsv, for "when am I free?" from a script
             // (only the app holds the Calendar grant).
             let days = Double(parts.count > 2 ? parts[2] : "7") ?? 7
             let from = Calendar.current.startOfDay(for: Date())
             let lines = core.meetingCalendar.busyLines(from: from, to: from.addingTimeInterval(days * 86_400))
-            try? FileManager.default.createDirectory(atPath: "/tmp/udha", withIntermediateDirectories: true)
-            try? lines.joined(separator: "\n").write(toFile: "/tmp/udha/calendar-busy.tsv", atomically: true, encoding: .utf8)
+            try? ClaudeStatusSidecar.prepareScratch()
+            try? lines.joined(separator: "\n").write(toFile: ClaudeStatusSidecar.scratchDirectory.appendingPathComponent("calendar-busy.tsv").path, atomically: true, encoding: .utf8)
             Log.app.info("UIDriver: wrote \(lines.count) busy events")
         case "overlay":
             NotificationCenter.default.post(name: .udhaOverlayDriverBloom,
                                             object: parts.count > 1 && parts[1] == "bloom")
         default:
-            Log.app.error("UIDriver: unknown command \(cmd)")
+            Log.app.error("UIDriver: unknown command")
         }
     }
 }

@@ -10,6 +10,7 @@ import Foundation
 /// queued audio. Auth failures park the queue on a slow tick (the user may
 /// paste a key mid-call). STT trouble never stops the capture side.
 actor TranscriptionEngine {
+    private let recoveryFolder: URL?
     private let stt: ElevenLabsSTTClient
     private let config: ConfigStore
 
@@ -18,16 +19,17 @@ actor TranscriptionEngine {
     private(set) var isHealthy = true
     /// Mirrors isHealthy onto the main actor for UI.
     var onHealthChange: (@MainActor (Bool) -> Void)?
-    var onSegments: (@MainActor ([TranscriptSegment]) -> Void)?
+    var onSegments: (@MainActor ([TranscriptSegment]) async -> Bool)?
 
     private let maxQueuedChunks = 200
 
-    init(stt: ElevenLabsSTTClient, config: ConfigStore) {
+    init(stt: ElevenLabsSTTClient, config: ConfigStore, recoveryFolder: URL? = nil) {
+        self.recoveryFolder = recoveryFolder
         self.stt = stt
         self.config = config
     }
 
-    func setOnSegments(_ handler: @escaping @MainActor ([TranscriptSegment]) -> Void) {
+    func setOnSegments(_ handler: @escaping @MainActor ([TranscriptSegment]) async -> Bool) {
         onSegments = handler
     }
 
@@ -41,9 +43,18 @@ actor TranscriptionEngine {
             Log.meeting.debug("STT: dropping silent \(chunk.source.rawValue) chunk (\(Int(chunk.duration))s, peak \(String(format: "%.2f", chunk.peakRMSPercent))%)")
             return
         }
+        var chunk = chunk
+        chunk.destinationID = PendingChunk.destination(api: cfg.sttAPI, url: cfg.sttBaseURL)
+        // Kept on disk until transcribed, so a chunk still queued when the
+        // meeting ends is retried later. Audio is only saved if that's allowed.
+        if let folder = recoveryFolder, cfg.keepAudioRecordings {
+            do { try PendingChunk.stage(chunk, folder: folder) }
+            catch { Log.meeting.error("Failed to save offline chunk. Keep the audio archive.") }
+        }
         queues[chunk.source, default: []].append(chunk)
         if queues[chunk.source]!.count > maxQueuedChunks {
-            queues[chunk.source]!.removeFirst()
+            // The worker may already be transcribing the head across an await.
+            queues[chunk.source]!.remove(at: 1)
             Log.meeting.error("STT: \(chunk.source.rawValue) queue over \(maxQueuedChunks) chunks — dropping oldest (audio survives in the .m4a)")
         }
         ensureWorker(for: chunk.source)
@@ -96,19 +107,24 @@ actor TranscriptionEngine {
                 Log.meeting.debug("STT: uploading \(source.rawValue) chunk (\(Int(chunk.duration))s @ \(String(format: "%.1f", chunk.startOffset))s)")
                 let wav = await MainActor.run { AudioPlayer.wrapAsWAV(chunk.pcm, sampleRate: 16000, channels: 1) }
                 let diarize = source == .system && cfg.diarizeSystemAudio
+                guard let destination = chunk.destinationID else { throw ElevenLabsError.invalidEndpoint }
                 let result = try await stt.transcribe(
                     wav: wav,
                     diarize: diarize,
-                    languageCode: cfg.languageCode.isEmpty ? nil : cfg.languageCode
+                    languageCode: cfg.languageCode.isEmpty ? nil : cfg.languageCode,
+                    expectedDestination: destination
                 )
+                guard !Task.isCancelled else { return }
                 queues[source]?.removeFirst()
                 attempt = 0
                 setHealthy(true)
                 let segments = Self.buildSegments(from: result, chunk: chunk, diarized: diarize)
-                if !segments.isEmpty, let deliver = onSegments {
-                    await MainActor.run { deliver(segments) }
+                if !segments.isEmpty {
+                    guard let deliver = onSegments, await deliver(segments) else { continue }
                 }
+                if let folder = recoveryFolder { PendingChunk.remove(chunk, folder: folder) }
             } catch {
+                guard !Task.isCancelled else { return }
                 attempt += 1
                 setHealthy(false)
                 let delay = Self.backoffSeconds(for: error, attempt: attempt)
@@ -116,7 +132,7 @@ actor TranscriptionEngine {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
-        workerFinished(source)
+        if !Task.isCancelled { workerFinished(source) }
     }
 
     private func setHealthy(_ healthy: Bool) {

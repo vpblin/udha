@@ -141,7 +141,7 @@ actor RecordingTranscriber {
     /// latency for a field nothing reads.
     private func transcribeChunk(_ pcm: Data, offset: TimeInterval, languageCode: String?) async throws -> [CaptionWord] {
         let wav = await MainActor.run { AudioPlayer.wrapAsWAV(pcm, sampleRate: Int(sampleRate), channels: 1) }
-        let result = try await stt.transcribe(wav: wav, diarize: false, languageCode: languageCode)
+        let result = try await stt.transcribe(wav: wav, diarize: false, languageCode: languageCode, needsWordTimings: true)
         guard let words = result.words else { return [] }
         return words.compactMap { word in
             // Scribe interleaves "spacing" and "audio_event" entries between

@@ -39,11 +39,12 @@ does not proxy your assistant.
 
 ## What needs a key or a server
 
-Each of these is off until you fill it in, and the corresponding code never opens a socket while it is empty.
+Each of these is off until you fill it in, and the corresponding code never opens a socket while it is empty. The
+exception is meeting transcription, which uses Ollama on this Mac (`http://localhost:11434`) by default.
 
 | Feature | What it needs |
 | --- | --- |
-| Meeting and video-caption transcription | **Either** an **ElevenLabs** API key (Scribe) **or** a local Whisper server you run — any HTTP endpoint returning Scribe's `{text, words[]}` shape. Point `meetings.sttBaseURL` at it. |
+| Meeting and video-caption transcription | **Either** an **ElevenLabs** API key (Scribe) **or** a local model. New installs use Ollama on this Mac for meetings. For ElevenLabs or a Whisper server returning Scribe's `{text, words[]}` shape, set `meetings.sttAPI` to `scribe` along with `sttBaseURL` and `sttModelID`. Captions always need word timings, so with Ollama they use ElevenLabs and need its key. |
 | Meeting notes, action items, process diagram, "ask about this call" | **Either** an **Anthropic API key** **or** a local **Ollama** server. Recording and transcription work with neither. |
 | Transcript / caption translation | An **Ollama** server (`localModel.baseURL`). |
 | Phone bridge, remote machines, session hand-off | **Your own relay server** plus **your own Auth0 tenant**. A self-hostable relay is in [`relay/`](relay/); the walkthrough is [docs/self-hosting.md](docs/self-hosting.md). |
@@ -76,8 +77,8 @@ Nothing in this repository points at anyone's servers, and no credential ships i
    With no team Xcode signs the Debug build to run locally, which is enough to try it. A real team is required
    for the Keychain data-protection path and for distributing the app. The bundle id also names the Keychain
    service and the `os.Logger` subsystem, so give it your own if you plan to keep two builds side by side.
-3. Build and run. First launch is a two-step sheet: an optional ElevenLabs key (transcription only — skip it
-   and meetings still record) and a "you're set" page. The permission prompts — Apple Events to Terminal.app,
+3. Build and run. First launch is a two-step sheet: an optional ElevenLabs key (for video captions — meetings
+   record without it and are transcribed by Ollama) and a "you're set" page. The permission prompts — Apple Events to Terminal.app,
    the microphone, system-audio recording, Accessibility — are asked for by the feature that needs them, the
    first time you use it, never at launch.
 
@@ -120,7 +121,8 @@ restored if you delete them; your own are never touched.
 
 **Inbox.** Slack DMs and mentions, filed per thread as they arrive, each stamped with when Udha saw it
 ("received 9:41") or that you answered it from here ("sent from Udha"). You can reply from the pane. It is a
-forward-only record of what arrived while Udha was running, not a Slack mirror.
+record of what arrived while Udha was running, not a Slack mirror. **Load recent messages** fetches one page of
+a channel when you ask for it.
 
 **Videos.** The screen/camera recorder: countdown, capture, transcription, caption editing, compositing to a
 landscape and a vertical master with captions burned in, optional translation of the caption track, joining
@@ -182,14 +184,18 @@ requirement, optional GPU services, and the first-run trust prompts that otherwi
 
 - Config: `~/Library/Application Support/Udha.AI/config.json`. Loaded tolerantly — the file on disk is merged
   onto the defaults, missing fields keep their default, and a broken file is backed up rather than thrown away.
-  A few knobs (`meetings.sttBaseURL`, `localModel`) are config-file-only; everything else has a Settings row.
+  A few knobs (`meetings.sttAPI`, `meetings.sttBaseURL`, `meetings.sttModelID`, `localModel`) are config-file-only; everything else has a Settings row.
 - Secrets: the macOS Keychain, under a service named after the bundle identifier. The accounts are
-  `elevenlabs_api_key`, `anthropic_api_key` and the bridge's `mobile_bridge_*` tokens.
+  `elevenlabs_api_key`, `anthropic_api_key` and the bridge's `mobile_bridge_*` tokens, plus the Slack, Linear, Todoist and
+  Toggl tokens you add.
 - Application data: `~/Library/Application Support/Udha.AI/` — `Agents/*.md`, `Meetings/<stamp-slug>/`,
   `Recordings/`, `slack-inbox.json`, the attention inbox.
 - Logs: `~/Library/Logs/Udha.AI/udha.log`, plus an `os.Logger` subsystem named after the bundle identifier.
   `verboseLogging` adds DEBUG lines to the file log only.
-- Runtime scratch: `/tmp/udha/` — pipe-pane logs, the status sidecar feed, staged attachments.
+- Runtime scratch: `~/.udha/runtime/` — pipe-pane logs, the status sidecar feed, staged attachments. Private to your
+  user. Attachments older than a day are removed when you add another; logs and status feeds stay.
+- Meeting audio that could not be transcribed yet waits in the meeting's own folder (`.udha-pending`, about 115 MB per
+  hour of speech per stream) until it is, or until you delete the meeting. Only when audio recordings are kept.
 
 ## Architecture
 
@@ -211,7 +217,7 @@ Udha is early, it was built for one person's desk first, and it shows in places.
   lying loudly, but it does degrade.
 - Remote *Open in Terminal* only recognises terminal windows Udha itself opened.
 - If more than one remote machine is online, only the first discovered auto-connects; click another to switch.
-- The Slack inbox never backfills history, so a fresh install starts empty.
+- The Slack inbox doesn't backfill on its own, so a fresh install starts empty.
 - Session hand-off assumes the machine's name also resolves as an SSH alias.
 
 ## Licence

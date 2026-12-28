@@ -1,10 +1,16 @@
 import SwiftUI
+import AppKit
 
 /// Hours worked in one week, by org, day and client. Numbers first: the big
 /// figures across the top, a stacked bar per day, then one row per client.
 struct TimePane: View {
     let core: AppCore
     @Bindable var shell: UdhaShellModel
+
+    @State private var addingTime = false
+    @State private var editingClients = false
+    @State private var deleting: TimeEntry?
+    @State private var actionError: String?
 
     private static let palette: [Color] = [.blue, .purple, .orange, .pink, .teal, .green, .indigo, .mint, .brown, .cyan, .yellow]
 
@@ -27,15 +33,30 @@ struct TimePane: View {
                     totals(week)
                     days(week)
                     clients(week)
+                    let added = isToggl ? [] : core.time.entries(inWeekStarting: shell.selectedWeek)
+                    if !added.isEmpty { addedByHand(added) }
+                    if let error = core.time.togglError ?? core.time.entriesError ?? actionError {
+                        Text(error)
+                            .font(UdhaTheme.text(11.5, .regular))
+                            .foregroundStyle(UdhaTheme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if !core.time.hostsWithoutActivity.isEmpty {
                         Text("Not counted: \(core.time.hostsWithoutActivity.joined(separator: ", ")) — agent update needed")
                             .font(UdhaTheme.text(11.5, .regular))
                             .foregroundStyle(UdhaTheme.warn)
                     }
+                } else if let error = core.time.togglError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(UdhaTheme.text(12, .medium))
+                        .foregroundStyle(UdhaTheme.badInk)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .udhaCard()
                 } else {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Counting…").foregroundStyle(UdhaTheme.secondary)
+                        Text(isToggl ? "Reading Toggl…" : "Counting…").foregroundStyle(UdhaTheme.secondary)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -50,6 +71,43 @@ struct TimePane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { core.time.refresh(weekStarting: shell.selectedWeek) }
         .onChange(of: shell.selectedWeek) { _, start in core.time.refresh(weekStarting: start) }
+        .sheet(isPresented: $addingTime) {
+            TimeEntrySheet(tracker: core.time, clients: clientNames, day: newEntryDay) { start in
+                shell.selectedWeek = TimeTracker.weekStart(containing: start)
+            }
+        }
+        .sheet(isPresented: $editingClients) {
+            TimeClientsSheet(config: core.config) { core.time.refresh(weekStarting: shell.selectedWeek) }
+        }
+        .alert("Delete this time?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { entry in
+            Button("Delete", role: .destructive) {
+                do {
+                    try core.time.deleteEntry(id: entry.id)
+                    actionError = nil
+                } catch {
+                    actionError = "Couldn’t delete that time. \(error.localizedDescription)"
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { entry in
+            Text("\(Self.span(entry)) for \(entry.client) will no longer count.")
+        }
+    }
+
+    private var isToggl: Bool { core.time.source == .toggl }
+
+    /// Clients to pick from when adding time: the configured ones and any
+    /// typed into earlier entries.
+    private var clientNames: [String] {
+        let configured = core.config.config.timeTracking.clients.map(\.name)
+        let typed = core.time.entries.map(\.client)
+        return Set(configured + typed).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Today while this week is on screen, else the Monday of the week shown.
+    private var newEntryDay: Date {
+        shell.selectedWeek == TimeTracker.weekStart(containing: Date()) ? Date() : shell.selectedWeek
     }
 
     // MARK: - Totals
@@ -62,10 +120,34 @@ struct TimePane: View {
             ForEach(orgs, id: \.key) { org, minutes in
                 big(UdhaFormat.hours(minutes), "\(org) · \(percent(minutes, of: w.minutes))")
             }
-            big(UdhaFormat.hours(w.meetingMinutes), "meetings")
-            big("\(w.prompts)", "prompts")
+            if !isToggl {
+                big(UdhaFormat.hours(w.meetingMinutes), "meetings")
+                big("\(w.prompts)", "prompts")
+            }
             if unassigned > 0 { big(UdhaFormat.hours(unassigned), "unassigned", tint: UdhaTheme.warn) }
             Spacer(minLength: 0)
+            if isToggl {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("From Toggl")
+                        .font(UdhaTheme.text(11, .semibold))
+                        .foregroundStyle(UdhaTheme.secondary)
+                    if let at = core.time.lastRefresh {
+                        Text("read \(at.formatted(date: .omitted, time: .shortened))")
+                            .font(UdhaTheme.text(10.5, .regular))
+                            .foregroundStyle(UdhaTheme.tertiary)
+                    }
+                }
+                Button("Open Toggl", systemImage: "arrow.up.right.square") {
+                    if let url = URL(string: "https://track.toggl.com/timer") { NSWorkspace.shared.open(url) }
+                }
+                .udhaButton(.ghost, height: 26)
+            } else {
+                Button("Clients", systemImage: "person.2") { editingClients = true }
+                    .udhaButton(.ghost, height: 26)
+                Button("Add time", systemImage: "plus") { addingTime = true }
+                    .udhaButton(.primary, height: 26)
+                    .disabled(core.time.entriesError != nil)
+            }
             Button {
                 core.time.refresh(weekStarting: shell.selectedWeek)
             } label: {
@@ -152,8 +234,10 @@ struct TimePane: View {
                 HStack(spacing: 14) {
                     header("Client", nil)
                     header("Hours", 230)
-                    header("Meetings", 70, trailing: true)
-                    header("Prompts", 60, trailing: true)
+                    if !isToggl {
+                        header("Meetings", 70, trailing: true)
+                        header("Prompts", 60, trailing: true)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
@@ -179,14 +263,65 @@ struct TimePane: View {
                                 .frame(width: 34, alignment: .trailing)
                         }
                         .frame(width: 230)
-                        Text(c.meetingMinutes > 0 ? UdhaFormat.hours(c.meetingMinutes) : "—")
-                            .font(UdhaTheme.text(13, .medium)).monospacedDigit()
+                        if !isToggl {
+                            Text(c.meetingMinutes > 0 ? UdhaFormat.hours(c.meetingMinutes) : "—")
+                                .font(UdhaTheme.text(13, .medium)).monospacedDigit()
+                                .foregroundStyle(UdhaTheme.secondary)
+                                .frame(width: 70, alignment: .trailing)
+                            Text(c.prompts > 0 ? "\(c.prompts)" : "—")
+                                .font(UdhaTheme.text(13, .medium)).monospacedDigit()
+                                .foregroundStyle(UdhaTheme.secondary)
+                                .frame(width: 60, alignment: .trailing)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .overlay(alignment: .top) { if index > 0 { HRule(color: UdhaTheme.hairline) } }
+                }
+            }
+            .udhaCard()
+            .udhaRounded(UdhaTheme.cardRadius)
+        }
+    }
+
+    // MARK: - Added by hand
+
+    /// "Tue 1 Dec · 10:00–11:30"
+    private static func span(_ entry: TimeEntry) -> String {
+        let day = DateFormatter(); day.dateFormat = "EEE d MMM"
+        let time = DateFormatter(); time.dateFormat = "HH:mm"
+        return "\(day.string(from: entry.start)) · \(time.string(from: entry.start))–\(time.string(from: entry.end))"
+    }
+
+    private func addedByHand(_ entries: [TimeEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            UdhaSectionHead(title: "Added by hand")
+            VStack(spacing: 0) {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    HStack(spacing: 14) {
+                        Text(Self.span(entry))
+                            .font(UdhaTheme.text(12.5, .medium)).monospacedDigit()
                             .foregroundStyle(UdhaTheme.secondary)
-                            .frame(width: 70, alignment: .trailing)
-                        Text(c.prompts > 0 ? "\(c.prompts)" : "—")
-                            .font(UdhaTheme.text(13, .medium)).monospacedDigit()
-                            .foregroundStyle(UdhaTheme.secondary)
-                            .frame(width: 60, alignment: .trailing)
+                            .frame(width: 170, alignment: .leading)
+                        HStack(spacing: 9) {
+                            RoundedRectangle(cornerRadius: 2).fill(color(entry.client)).frame(width: 4, height: 22)
+                            Text(entry.client)
+                                .font(UdhaTheme.text(13, .semibold))
+                                .foregroundStyle(UdhaTheme.label)
+                            if !entry.note.isEmpty {
+                                Text(entry.note)
+                                    .font(UdhaTheme.text(12.5, .regular))
+                                    .foregroundStyle(UdhaTheme.secondary)
+                                    .lineLimit(1)
+                                    .help(entry.note)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(UdhaFormat.hours(Int(entry.end.timeIntervalSince(entry.start) / 60)))
+                            .font(UdhaTheme.text(14, .bold)).monospacedDigit()
+                        UdhaIconButton(symbol: "trash", size: 12, help: "Delete this time") { deleting = entry }
+                            .accessibilityLabel("Delete \(Self.span(entry)) for \(entry.client)")
+                            .disabled(core.time.entriesError != nil)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 9)

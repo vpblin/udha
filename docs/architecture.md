@@ -138,7 +138,7 @@ while the app lives; activation policy is `.regular` and the app keeps running a
 Each `SessionConfig` (label, directory, command, args, priority) is spawned by `SessionManager.spawn` into a tmux
 session named `udha-{label}-{shortid}`.
 
-- Output is piped to `/tmp/udha/{tmuxName}.log` with `tmux pipe-pane`; `TmuxSession` streams it with a `tail -F`
+- Output is piped to `~/.udha/runtime/{tmuxName}.log` with `tmux pipe-pane`; `TmuxSession` streams it with a `tail -F`
   subprocess into a 2000-line `RingBuffer` (ANSI stripped).
 - `tmux capture-pane` polls every 2s for a visible-pane snapshot — the only thing that works for a TUI that
   redraws instead of emitting lines. `tmux has-session` polls every 1s to detect exits and propagate exit codes.
@@ -169,7 +169,7 @@ collapse).
 > array — a non-optional key would fail to decode every pre-existing entry and reset the whole config. Any new
 > per-session field has to be optional for the same reason.
 
-**Attachments.** Dropping an image on the session pane copies it into `/tmp/udha/attachments` and puts its path
+**Attachments.** Dropping an image on the session pane copies it into `~/.udha/runtime/attachments` and puts its path
 at the head of the next message: a tmux pane cannot be handed bytes, so a path the assistant reads is the trick.
 A session on another machine gets its own copy over `scp` first, and Send stays disabled until that copy lands.
 
@@ -180,7 +180,7 @@ Three sources, in precedence order. All rule-based. **Do not add an LLM here.**
 ### 1. `ClaudeStatusSidecar` — hooks + statusLine
 
 Claude is spawned with `--settings <generated udha.json>` and `UDHA_SESSION_ID` / `UDHA_STATUS_DIR` in its
-environment. Two generated `sh` scripts append hook payloads to `/tmp/udha/status/<uuid>.jsonl` and overwrite
+environment. Two generated `sh` scripts append hook payloads to `~/.udha/runtime/status/<uuid>.jsonl` and overwrite
 `<uuid>.status.json` with the statusLine payload; `TmuxSession` follows the first with `tail -F` and the second
 is read on demand. This yields exact tool names (`PreToolUse.tool_input`), unambiguous turn ends (`Stop`),
 permission prompts (`Notification`), real context-window usage and real spend.
@@ -402,9 +402,9 @@ Both are converted to PCM16 mono 16k and cut into 15–45s chunks on silence bou
 uses sample-count offsets so the timeline cannot drift. `TranscriptionEngine` keeps a per-stream FIFO, a silence
 gate and indefinite backoff — an STT outage never stops capture, and chunks queue until it returns.
 
-- **The STT endpoint is configurable** (`meetings.sttBaseURL`). The default is a hosted service; pointing it at a
-  local GPU Whisper server that returns the same `{text, words[]}` shape transcribes for free. Plain-HTTP local
-  calls need `NSAllowsLocalNetworking` in `Info.plist`, and the request timeout is 120s so a cold model load is
+- **The STT endpoint is configurable** (`meetings.sttBaseURL`, `sttAPI`, `sttModelID`). New installs use Ollama on
+  the same Mac (`openai`). `scribe` is ElevenLabs, or a server that returns the same `{text, words[]}` shape. Plain-HTTP local
+  calls need `NSAllowsLocalNetworking` in `Info.plist`, and the request timeout is 600s so a cold model load is
   not cut off.
 - `MeetingRecorder` is a `@MainActor` state machine (idle → recording ⇄ paused → stopping → finished). Microphone
   denied is fatal; system audio denied degrades to mic-only. Wake observers and a 5s watchdog rebuild dead
@@ -539,7 +539,7 @@ per-thread history keyed `teamID/channelID`, bounded at 60 threads × 60 message
 `Application Support/Udha.AI/slack-inbox.json`. Every stored message carries a `disposition` — "received 9:41"
 for something the poller brought in, "sent from Udha" for a reply you wrote here. (The field predates this and
 used to record whether the message had been read aloud; the speech layer is gone, the stamp is not.) It is a
-forward-only record of what arrived while Udha was running and never backfills from Slack.
+record of what arrived while Udha was running. It backfills only when you press "Load recent messages", one page per channel.
 
 ## Bridge, remote hosts and udha-agent
 
@@ -656,7 +656,7 @@ because the kernel reclaims the tap's mach port on process death. The lock canno
   `quickCommands`, `newSession`, `appearance`, `claudeAccounts`, `accountFailover`, plus flags —
   `reclaimTerminalWindows`, `embeddedTerminal`, `hideSessionList`, `verboseLogging`, `statusSidecarEnabled`,
   `staleAfterSeconds` (1800), `hasCompletedFirstRun`.
-- Config-file-only, with no Settings row: `meetings.sttBaseURL` (default `https://api.elevenlabs.io`) and
+- Config-file-only, with no Settings row: `meetings.sttBaseURL` (default `http://localhost:11434`), `meetings.sttAPI` (`openai`), `meetings.sttModelID` and
   `localModel` (`baseURL` default `http://localhost:11434`, `contextTokens` 65536).
 - Settings controls bind through `ConfigStore.binding(\.some.keyPath)`, which routes writes through `mutate` so
   every change persists the same way. **Config writes are always `config.mutate { … }`** — that block saves.
@@ -676,7 +676,7 @@ because the kernel reclaims the tap's mach port on process death. The lock canno
 - Everything touching `AppCore` is `@MainActor`. Expensive readings hop off it and capture what the main actor
   knows *before* the hop.
 - **No LLM in the session-status pipeline.** Status is hooks plus rules. The meeting recorder and the video
-  captioner are the only subsystems allowed a model dependency, and both degrade to "works without it".
+  captioner may depend on a model, and both degrade to "works without it". Planner drafts and Ask Inbox call one only when you ask.
 - Anything under `Sessions/`, `Bridge/`, `Config/`, `Agents/` or `Activity/` is compiled for Linux too. Fence
   Mac-only code with `#if !UDHA_AGENT` and Apple frameworks with `#if canImport(...)`, and remember those files
   are **symlinked** into the agent — editing the copy under `udha-agent/Sources/udha-agent/Shared/` edits the

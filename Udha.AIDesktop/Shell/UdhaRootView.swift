@@ -75,7 +75,9 @@ struct UdhaRootView: View {
         .modifier(UdhaUIDriver(core: core, shell: shell))
         .animation(UdhaTheme.quick, value: shell.paletteOpen)
         .animation(UdhaTheme.quick, value: shell.settingsOpen)
-        .frame(minWidth: 1180, minHeight: 660)
+        // A portrait 1080-point display can be narrower than the normal
+        // desktop layout. Keep the rail and the trailing actions on-screen.
+        .frame(minWidth: 960, minHeight: 660)
         .tint(UdhaTheme.accent)
         .sheet(isPresented: $shell.newSessionOpen) {
             UdhaNewSessionSheet(core: core, seed: shell.newSessionSeed, clearSeed: { shell.newSessionSeed = nil },
@@ -95,6 +97,9 @@ struct UdhaRootView: View {
             .interactiveDismissDisabled()
         }
         .onAppear { onAppear() }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("ai.udha.meet.saved"))) { note in
+            if let name = note.object as? String { core.meetings.store.importMeet(name) }
+        }
         .onChange(of: shell.selectedSessionID) { _, new in
             core.stateStore.focusedSessionID = new
         }
@@ -152,12 +157,24 @@ struct UdhaRootView: View {
     private var content: some View {
         switch shell.section {
         case .sessions: SessionsPane(core: core, shell: shell)
-        case .meetings: MeetingsPane(core: core, shell: shell)
+        case .meetings:
+            if core.config.config.meetings.useUdhaRecorder && !shell.browsingArchive { MeetingsPane(core: core, shell: shell) }
+            else { MeetilyPane(core: core) }
         case .agents:   AgentsPane(core: core, shell: shell)
         case .inbox:    InboxPane(core: core, shell: shell)
         case .videos:   VideosPane(core: core, shell: shell)
         case .machines: MachinesPane(core: core, shell: shell)
         case .time:     TimePane(core: core, shell: shell)
+        case .planner:  PlannerPane(core: core, shell: shell)
+        case .memory: MemoryDashboard(folders: core.config.config.sessions.filter { $0.enabled }.map(\.directory),
+                                      selected:$shell.liveFolder, sessions:core.stateStore.all.map { ($0.id,$0.label,$0.directory) },
+                                      openSession:{ shell.select(session:$0) }, connections:{ shell.go(.connections) },
+                                      reset:{ core.sessionManager.resetRecovery(for:$0) })
+        case .connections: ConnectionsPane(core: core, shell: shell)
+        case .brain:    BrainPane(core: core, shell: shell)
+        case .rules: RulesPane(core: core, shell: shell)
+        case .workflow: WorkflowPane(core:core, shell:shell)
+        case .tokenSaver: TokenSaverPane(core:core, shell:shell)
         case .usage:    UsagePane(core: core, shell: shell)
         }
     }
@@ -173,7 +190,7 @@ struct UdhaRootView: View {
             shell.selectedMeetingID = core.meetings.store.meetings.first?.id
         }
         if shell.selectedThreadID == nil {
-            shell.selectedThreadID = core.slack.inbox.threads.first?.id
+            shell.selectedThreadID = core.slack.inbox.conversations.first?.id
         }
         // A meeting already running when the window opens (auto-record fired
         // while it was closed) should land you on the live view, not on an old
@@ -194,6 +211,8 @@ struct UdhaRootView: View {
     private func recordShortcut() {
         if core.meetings.live != nil {
             shell.openLive()
+        } else if !core.config.config.meetings.useUdhaRecorder {
+            MeetilyStore.openMeetily()
         } else {
             Task { await core.meetings.start(mode: .standard) }
             shell.openLive()
@@ -275,10 +294,19 @@ struct UdhaToolbar: ViewModifier {
             return waiting > 0 ? "\(waiting) waiting on you" : "\(all.count) supervised"
         case .machines: return "This Mac and every box running udha-agent"
         case .time:     return core.time.week.map { UdhaFormat.hours($0.minutes) + " this week" } ?? "Hours by client"
+        case .planner:  return "Daily and weekly tasks"
+        case .memory: return "Lessons, recovery and project checkpoints"
+        case .rules: return "How agents should work with you"
+        case .workflow: return "Tasks, reviews and project health"
+        case .tokenSaver: return "Local agent counters and context settings"
+        case .connections: return "Sources and project access"
+        case .brain:    return "Live project search and historical notes"
         case .usage:    return core.remoteHosts.discovery.usageReport.map { "\($0.people.count) people · last \($0.days) days" } ?? "Who uses your relay"
-        case .meetings: return core.meetings.live != nil ? "Recording now" : "\(core.meetings.store.meetings.count) recorded"
+        case .meetings:
+            if !core.config.config.meetings.useUdhaRecorder { return "\(core.meetily.meetings.count) recorded in Meetily" }
+            return core.meetings.live != nil ? "Recording now" : "\(core.meetings.store.meetings.count) recorded"
         case .agents:   return "\(core.agents.agents.count) reusable prompts"
-        case .inbox:    return core.slack.inbox.unreadCount > 0 ? "\(core.slack.inbox.unreadCount) unread" : "\(core.slack.inbox.threads.count) threads"
+        case .inbox:    return core.slack.inbox.unreadCount > 0 ? "\(core.slack.inbox.unreadCount) unread" : "\(core.slack.inbox.conversations.count) threads"
         case .videos:   return "\(core.recordings.store.recordings.count) recordings"
         }
     }
@@ -308,6 +336,14 @@ struct UdhaToolbar: ViewModifier {
             }
             .udhaButton(.danger, height: 26, hPadding: 11)
             .help("Open the live meeting — stop it from there (⌘⇧R)")
+        } else if !core.config.config.meetings.useUdhaRecorder {
+            Button {
+                MeetilyStore.openMeetily()
+            } label: {
+                UdhaLabel(title: "Record in Meetily", icon: "record.circle")
+            }
+            .udhaButton(.ghost, height: 26, hPadding: 11)
+            .help("Meetily records your meetings (Settings → Meetings)")
         } else {
             Button {
                 Task { await core.meetings.start(mode: .standard) }

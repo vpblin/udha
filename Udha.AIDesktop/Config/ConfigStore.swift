@@ -9,7 +9,11 @@ import os
 final class ConfigStore {
     var config: AppConfig = AppConfig()
 
+    private let override: URL?
+    init(directoryURL: URL? = nil) { override = directoryURL }
+
     private var directoryURL: URL {
+        if let override { return override }
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -69,16 +73,31 @@ final class ConfigStore {
 
     // Tolerant decode: merge on-disk JSON onto default struct values so
     // adding new fields doesn't nuke existing user config.
-    private func tolerantDecode(data: Data) throws -> AppConfig {
+    func tolerantDecode(data: Data) throws -> AppConfig {
         let defaults = AppConfig()
         let defaultData = try JSONEncoder().encode(defaults)
         guard var merged = try JSONSerialization.jsonObject(with: defaultData) as? [String: Any],
-              let onDisk = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              var onDisk = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return try JSONDecoder().decode(AppConfig.self, from: data)
         }
+        Self.keepLegacySTT(&onDisk)
         Self.deepMerge(&merged, with: onDisk)
         let mergedData = try JSONSerialization.data(withJSONObject: merged)
         return try JSONDecoder().decode(AppConfig.self, from: mergedData)
+    }
+
+    /// STT moved from ElevenLabs to a local Ollama by default, and `sttAPI`
+    /// arrived with that change, so every config.json without it predates the
+    /// switch. Such a config keeps ElevenLabs for whichever STT keys it lacks;
+    /// without this, the merge would pair its ElevenLabs URL with the new
+    /// "openai" shape and every chunk would fail.
+    static func keepLegacySTT(_ onDisk: inout [String: Any]) {
+        var meetings = onDisk["meetings"] as? [String: Any] ?? [:]
+        guard meetings["sttAPI"] == nil else { return }
+        meetings["sttAPI"] = "scribe"
+        if meetings["sttBaseURL"] == nil { meetings["sttBaseURL"] = MeetingsConfig.elevenLabsSTTBaseURL }
+        if meetings["sttModelID"] == nil { meetings["sttModelID"] = MeetingsConfig.elevenLabsSTTModelID }
+        onDisk["meetings"] = meetings
     }
 
     private static func deepMerge(_ dst: inout [String: Any], with src: [String: Any]) {

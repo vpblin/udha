@@ -127,9 +127,14 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     /// log is unreadable without knowing which kind of session it was.
     var kind: String { attachCommand.contains("/usr/bin/ssh") ? "remote" : "local" }
 
+    private let reconnectOnFailure: Bool
+
     /// - Parameter attachCommand: a `/bin/sh -c` line that attaches to the
     ///   session's tmux, locally or over SSH.
-    init(sessionID: UUID, attachCommand: String) {
+    /// - Parameter reconnectOnFailure: off for a hand-typed SSH alias. Retrying
+    ///   can't fix a missing tmux, and repeated failed logins can lock an account.
+    init(sessionID: UUID, attachCommand: String, reconnectOnFailure: Bool = true) {
+        self.reconnectOnFailure = reconnectOnFailure
         self.sessionID = sessionID
         self.attachCommand = attachCommand
         self.view = UdhaTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
@@ -193,7 +198,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         attachedAt = Date()
         view.startProcess(executable: "/bin/sh", args: ["-c", attachCommand],
                           environment: Terminal.getEnvironmentVariables(termName: "xterm-256color"))
-        Log.pty.info("embedded terminal: attached \(self.sessionID) via \(self.attachCommand)")
+        Log.pty.info("embedded terminal: attached \(self.sessionID) via \(self.kind)")
     }
 
     /// Re-attach after the client exited, reusing the same view.
@@ -229,7 +234,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
             // link (ssh exits 255 — 65280 as a wait status): the Mac slept,
             // Wi-Fi blinked, Tailscale rebound. The session is fine, so attach
             // again by itself rather than leave a banner to click.
-            if code != 0, kind == "remote", started {
+            if reconnectOnFailure, code != 0, kind == "remote", started {
                 if Date().timeIntervalSince(attachedAt) > 60 { reconnectAttempts = 0 }
                 if reconnectAttempts < Self.reconnectDelays.count {
                     let delay = Self.reconnectDelays[reconnectAttempts]
@@ -247,7 +252,9 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
             }
             let reason = code == 0
                 ? "Detached. The session is still running."
-                : "Connection ended (exit \(code)). The session is still running."
+                : kind == "remote"
+                    ? "Connection ended (exit \(code)). Check the SSH connection and session status."
+                    : "The terminal lost its connection to this session."
             setStatus(.ended(reason))
         }
     }

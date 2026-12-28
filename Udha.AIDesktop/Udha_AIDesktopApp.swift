@@ -10,8 +10,15 @@ struct Udha_AIDesktopApp: App {
         // the standalone Meetings window in, and Settings became a modal so it
         // can be searched across every section at once.
         Window("Udha", id: "main") {
-            UdhaRootView()
-                .environment(delegate.bootstrapCore())
+            // A test host builds nothing: AppCore reads the Keychain, and a test
+            // build's different signature turns that into a password prompt
+            // that stalls the test run until someone answers it.
+            if AppDelegate.isTestHost {
+                EmptyView()
+            } else {
+                UdhaRootView()
+                    .environment(delegate.bootstrapCore())
+            }
         }
         // A real title bar with a unified (52pt) toolbar: the section's name
         // and hint sit beside the traffic lights, the meeting control and
@@ -32,11 +39,15 @@ struct Udha_AIDesktopApp: App {
             }
         }
 
-        MenuBarExtra {
-            MenuBarContent(core: delegate.bootstrapCore())
+        MenuBarExtra(isInserted: .constant(!AppDelegate.isTestHost)) {
+            if !AppDelegate.isTestHost {
+                MenuBarContent(core: delegate.bootstrapCore())
+            }
         } label: {
-            let core = delegate.bootstrapCore()
-            MenuBarStatusView(inputLock: core.inputLock, stateStore: core.stateStore, meetings: core.meetings)
+            if !AppDelegate.isTestHost {
+                let core = delegate.bootstrapCore()
+                MenuBarStatusView(inputLock: core.inputLock, stateStore: core.stateStore, meetings: core.meetings)
+            }
         }
         .menuBarExtraStyle(.window)
     }

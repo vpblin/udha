@@ -80,9 +80,11 @@ struct TimeWeek: Sendable {
     static let unassigned = "Unassigned"
 }
 
-/// Turns prompts, meetings and Mac activity into minutes per client.
+/// Turns hand-added time, prompts, meetings and Mac activity into minutes per
+/// client.
 ///
-/// Minute by minute: a meeting owns its minutes; otherwise a minute is work
+/// Minute by minute: time added by hand owns its minutes, whatever else
+/// happened then; next a meeting owns its minutes; otherwise a minute is work
 /// if it falls inside a stretch of prompts (no gap longer than `gapMinutes`,
 /// plus `promptTailMinutes` after the last one) or the Mac was in use, and it
 /// goes to the client of the nearest prompt in that stretch. A Mac minute with
@@ -90,7 +92,7 @@ struct TimeWeek: Sendable {
 /// to Unassigned — it is never guessed.
 enum TimeRollup {
     static func week(starting start: Date, prompts rawPrompts: [PromptEvent], meetings: [TimeMeeting],
-                     activity: [ActivityMinute], config: TimeTrackingConfig,
+                     entries: [TimeEntry], activity: [ActivityMinute], config: TimeTrackingConfig,
                      calendar: Calendar = .current) -> TimeWeek {
         let end = calendar.date(byAdding: .day, value: 7, to: start)!
         let gap = config.gapMinutes * 60
@@ -118,6 +120,7 @@ enum TimeRollup {
                 let who = client(forMeeting: m, config.clients)
                 return m.spans.map { ((start: $0.0, end: $0.1), who) }
             }
+        let entrySpans = entries.filter { $0.end > start && $0.start < end }
         var activeMinutes: [Int: String] = [:]
         for m in activity { activeMinutes[Int(m.at.timeIntervalSince1970 / 60)] = m.app }
 
@@ -134,8 +137,9 @@ enum TimeRollup {
 
             var who: String?
             var inMeeting = false
-            if let m = meetingSpans.first(where: { $0.0.start <= t && t < $0.0.end }) {
-                // Only the stretches where someone spoke (see TimeMeeting.spans).
+            if let entry = entrySpans.first(where: { $0.start <= t && t < $0.end }) {
+                who = entry.client
+            } else if let m = meetingSpans.first(where: { $0.0.start <= t && t < $0.0.end }) {
                 who = m.1; inMeeting = true
             } else {
                 let sincePrev = previous.map { t.timeIntervalSince(prompts[$0].at) }
@@ -167,7 +171,10 @@ enum TimeRollup {
         }
 
         var orgOf: [String: String] = [:]
-        for c in config.clients where orgOf[c.name] == nil { orgOf[c.name] = c.org }
+        for c in config.clients where orgOf[c.name] == nil {
+            let org = c.org.trimmingCharacters(in: .whitespacesAndNewlines)
+            orgOf[c.name] = org.isEmpty ? "—" : org
+        }
         var promptCount: [String: Int] = [:]
         for (i, p) in prompts.enumerated() where p.at >= start { promptCount[promptClients[i], default: 0] += 1 }
         let clients = perClient.map { name, v in

@@ -66,6 +66,9 @@ struct UdhaSettingsSheet: View {
 
     @State private var elevenLabsKey = ""
     @State private var anthropicKey = ""
+    @State private var linearKey = ""
+    @State private var todoistKey = ""
+    @State private var togglKey = ""
     @State private var inputDevices: [AudioDevice] = []
     @State private var outputDevices: [AudioDevice] = []
     @State private var screenRevision = 0
@@ -766,6 +769,11 @@ struct UdhaSettingsSheet: View {
     private var meetingsRows: [UdhaSettingRow] {
         [
             .init(
+                id: "m-udha-recorder", title: "Use Udha’s own recorder",
+                help: "Off: Meetily records your meetings and Udha shows them with Meetily’s summaries. On: Udha records and summarises meetings itself.",
+                control: toggle(config.binding(\.meetings.useUdhaRecorder))
+            ),
+            .init(
                 id: "m-auto", title: "Auto-start when another app takes the mic",
                 help: "Zoom, Meet, FaceTime — recording begins on its own.",
                 control: toggle(config.binding(\.meetings.autoRecordMeetings))
@@ -1103,6 +1111,78 @@ struct UdhaSettingsSheet: View {
                         .udhaButton(.ghost, height: 28, hPadding: 10)
                 })
             ),
+            .init(
+                id: "k-linear", title: "Linear API key",
+                help: "For Planner → Draft with Gemma: reads your open assigned issues. Create one in Linear → Settings → Security & access.",
+                control: AnyView(HStack(spacing: 8) {
+                    SecureField(core.keychain.has(.linearAPIKey) ? "•••• stored" : "lin_api_…",
+                                text: $linearKey)
+                        .textFieldStyle(.plain)
+                        .font(UdhaTheme.mono(12))
+                        .padding(.horizontal, 9)
+                        .frame(width: 240, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UdhaTheme.card))
+                        .udhaOutline(radius: 8)
+                    Button("Replace") { save(linearKey, as: .linearAPIKey, label: "Linear key") }
+                        .udhaButton(.ghost, height: 28, hPadding: 10)
+                    if core.keychain.has(.linearAPIKey) {
+                        Button("Clear") {
+                            core.keychain.delete(.linearAPIKey)
+                            flash("Linear key cleared")
+                        }
+                        .udhaButton(.bare, height: 28, hPadding: 8)
+                    }
+                })
+            ),
+            .init(
+                id: "k-todoist", title: "Todoist API token",
+                help: "Switches Planner to Todoist: adding, editing, completing or deleting a task there changes Todoist right away. Brain also reads your open tasks and makes the changes you approve with Apply. Copy it from Todoist → Settings → Integrations → Developer.",
+                control: AnyView(HStack(spacing: 8) {
+                    SecureField(core.keychain.has(.todoistAPIToken) ? "•••• stored" : "token",
+                                text: $todoistKey)
+                        .textFieldStyle(.plain)
+                        .font(UdhaTheme.mono(12))
+                        .padding(.horizontal, 9)
+                        .frame(width: 240, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UdhaTheme.card))
+                        .udhaOutline(radius: 8)
+                        .onSubmit { save(todoistKey, as: .todoistAPIToken, label: "Todoist token") }
+                    Button("Save") { save(todoistKey, as: .todoistAPIToken, label: "Todoist token") }
+                        .udhaButton(.ghost, height: 28, hPadding: 10)
+                    if core.keychain.has(.todoistAPIToken) {
+                        Button("Clear") {
+                            core.keychain.delete(.todoistAPIToken)
+                            core.planner.connect(token: nil, config: core.config.config.todoist)
+                            flash("Todoist token cleared")
+                        }
+                        .udhaButton(.bare, height: 28, hPadding: 8)
+                    }
+                })
+            ),
+            .init(
+                id: "k-toggl", title: "Toggl API token",
+                help: "For Time: shows your Toggl Track hours, read-only. Copy it from Toggl Track → Profile settings → API Token.",
+                control: AnyView(HStack(spacing: 8) {
+                    SecureField(core.keychain.has(.togglAPIToken) ? "•••• stored" : "token",
+                                text: $togglKey)
+                        .textFieldStyle(.plain)
+                        .font(UdhaTheme.mono(12))
+                        .padding(.horizontal, 9)
+                        .frame(width: 240, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UdhaTheme.card))
+                        .udhaOutline(radius: 8)
+                        .onSubmit { save(togglKey, as: .togglAPIToken, label: "Toggl token") }
+                    Button("Save") { save(togglKey, as: .togglAPIToken, label: "Toggl token") }
+                        .udhaButton(.ghost, height: 28, hPadding: 10)
+                    if core.keychain.has(.togglAPIToken) {
+                        Button("Clear") {
+                            core.keychain.delete(.togglAPIToken)
+                            flash("Toggl token cleared")
+                        }
+                        .udhaButton(.bare, height: 28, hPadding: 8)
+                    }
+                })
+            ),
             .note("Keys live in the macOS Keychain, never in the config file."),
 
             .head("Audio"),
@@ -1325,6 +1405,12 @@ struct UdhaSettingsSheet: View {
             flash("\(label) saved")
             if key == .elevenLabsAPIKey { elevenLabsKey = "" }
             if key == .anthropicAPIKey { anthropicKey = "" }
+            if key == .linearAPIKey { linearKey = "" }
+            if key == .todoistAPIToken {
+                todoistKey = ""
+                core.planner.connect(token: trimmed, config: core.config.config.todoist)
+            }
+            if key == .togglAPIToken { togglKey = "" }
         } catch {
             flash("Could not save \(label)")
         }

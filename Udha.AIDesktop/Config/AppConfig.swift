@@ -431,10 +431,24 @@ struct LocalModelConfig: Codable, Hashable {
 struct MeetingsConfig: Codable, Hashable {
     // Capture / transcription
     var keepAudioRecordings: Bool = true
-    var sttModelID: String = "scribe_v1"
-    /// Speech-to-text endpoint. Default = ElevenLabs Scribe; point at a local
-    /// GPU Whisper server (e.g. http://your-gpu-box:8770) to transcribe for free.
-    var sttBaseURL: String = "https://api.elevenlabs.io"
+    /// Default = Gemma on the local Ollama. This tag hears a whole 45 s chunk;
+    /// a tag that stops at 30 s silently drops the rest of every chunk.
+    var sttModelID: String = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:latest"
+    /// Speech-to-text endpoint. Default = Ollama on this machine; set it to
+    /// `elevenLabsSTTBaseURL` (with `sttAPI` "scribe" and `sttModelID`
+    /// "scribe_v1") for ElevenLabs Scribe, or to a GPU box on your network.
+    var sttBaseURL: String = "http://localhost:11434"
+    /// "scribe" = POST /v1/speech-to-text (ElevenLabs, or a server with its
+    /// shape). "openai" = POST /v1/audio/transcriptions, as Ollama serves it;
+    /// `sttModelID` is then the Ollama model tag. config.json only. A
+    /// config.json written before this key existed keeps ElevenLabs
+    /// (ConfigStore.keepLegacySTT).
+    var sttAPI: String = "openai"
+    /// ElevenLabs Scribe: the STT default before local Gemma, and what video
+    /// captions use when meetings go to a local model (captions need the
+    /// per-word timings only Scribe returns).
+    static let elevenLabsSTTBaseURL = "https://api.elevenlabs.io"
+    static let elevenLabsSTTModelID = "scribe_v1"
     var sttChunkSeconds: Int = 45
     var sttMinChunkSeconds: Int = 15
     /// Chunks whose peak RMS stays below this % of Int16 full scale are treated
@@ -459,6 +473,9 @@ struct MeetingsConfig: Codable, Hashable {
     /// dictating a message is a surprise, not a convenience. Turn it on from
     /// Settings → Meetings, or ⌘K, if you want it.
     var autoRecordMeetings: Bool = false
+    /// Off: Meetily records, and the Meetings section shows Meetily's meetings and summaries.
+    /// On: Udha's own recorder, as before.
+    var useUdhaRecorder: Bool = true
     /// On, and independent of auto-start. Starting on a guess is a surprise;
     /// *stopping* when the call it was recording has plainly ended is a safety
     /// net — the failure it prevents is a meeting you started by hand and
@@ -711,6 +728,17 @@ struct NewSessionDefaults: Codable, Hashable {
     }
 }
 
+/// Todoist project and section labels for the planner.
+struct TodoistPlannerConfig: Codable, Hashable {
+    var workProject: String = "Work"
+    var personalProject: String = "Personal"
+    var clientSections: [String] = []
+    var workClient: String = "Work"
+    var personalClient: String = "Personal"
+    /// How often the Planner reloads from Todoist while it is open.
+    var refreshSeconds: Double = 60
+}
+
 struct AppConfig: Codable, Hashable {
     var version: Int = 4
     var sessions: [SessionConfig] = []
@@ -786,6 +814,16 @@ struct AppConfig: Codable, Hashable {
     var accountFailover: AccountFailoverConfig = AccountFailoverConfig()
     /// Hours worked, per client, from prompts, meetings and Mac activity.
     var timeTracking: TimeTrackingConfig = TimeTrackingConfig()
+    /// Where the Brain section finds the configured context tool.
+    var brain: BrainConfig = BrainConfig()
+    /// Planner ↔ Todoist: which project and sections stand for which client.
+    var todoist: TodoistPlannerConfig = TodoistPlannerConfig()
+}
+
+/// The Brain section runs `shctx.py ask --json` in this folder.
+struct BrainConfig: Codable, Hashable {
+    var contextFolder: String = ""
+    var python: String = "/usr/bin/python3"
 }
 
 // MARK: - Time tracking

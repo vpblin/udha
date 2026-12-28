@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Claude Code can run a command on every lifecycle event (hooks) and on every
 /// status-line repaint. We point both at tiny shell scripts that dump their
-/// stdin JSON into `/tmp/udha/status/<session-uuid>.*`, then tail those files —
+/// stdin JSON into `~/.udha/runtime/status/<session-uuid>.*`, then tail those files —
 /// the same `tail -F` idiom the pane log already uses, so no ports, no
 /// entitlements, no daemon.
 ///
@@ -26,20 +26,47 @@ enum ClaudeStatusSidecar {
             .appendingPathComponent("Udha.AI/hooks", isDirectory: true)
     }
 
-    /// Kept under /tmp alongside the pane logs. These are pure scratch: losing
-    /// them to a /tmp sweep costs nothing, the next event recreates the file.
-    static let statusDirectory = URL(fileURLWithPath: "/tmp/udha/status", isDirectory: true)
+    /// Pane logs, status feeds and staged attachments, private to this user.
+    /// Pure scratch: deleting it costs nothing. Only attachments are swept, after a day.
+    nonisolated static var scratchDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".udha/runtime", isDirectory: true)
+    }
+    static let statusDirectory = scratchDirectory.appendingPathComponent("status", isDirectory: true)
 
     static var settingsPath: URL { supportDirectory.appendingPathComponent("sidecar-settings.json") }
     private static var hookScriptPath: URL { supportDirectory.appendingPathComponent("udha-hook.sh") }
     private static var statusLineScriptPath: URL { supportDirectory.appendingPathComponent("udha-statusline.sh") }
 
-    static func eventsFile(for id: UUID) -> URL {
-        statusDirectory.appendingPathComponent("\(id.uuidString.lowercased()).jsonl")
+    /// Where sessions launched before the move out of /tmp still write.
+    private static let legacyStatusDirectory = URL(fileURLWithPath: "/tmp/udha/status", isDirectory: true)
+
+    static func eventsFile(for id: UUID) -> URL { feed(id, "jsonl") }
+    static func snapshotFile(for id: UUID) -> URL { feed(id, "status.json") }
+
+    /// A surviving process keeps the folder it was launched with, so an old
+    /// feed is used until the session has written to the new place.
+    private static func feed(_ id: UUID, _ suffix: String) -> URL {
+        let name = "\(id.uuidString.lowercased()).\(suffix)"
+        let current = statusDirectory.appendingPathComponent(name)
+        let legacy = legacyStatusDirectory.appendingPathComponent(name)
+        return !hasContent(current) && hasContent(legacy) ? legacy : current
     }
 
-    static func snapshotFile(for id: UUID) -> URL {
-        statusDirectory.appendingPathComponent("\(id.uuidString.lowercased()).status.json")
+    /// Non-empty and ours: /tmp is shared with other users.
+    private static func hasContent(_ url: URL) -> Bool {
+        guard let info = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return (info[.size] as? NSNumber)?.intValue ?? 0 > 0
+            && (info[.ownerAccountID] as? NSNumber)?.uint32Value == getuid()
+    }
+
+    static func usesLegacyFeed(_ id: UUID) -> Bool {
+        eventsFile(for: id).deletingLastPathComponent().path == legacyStatusDirectory.path
+    }
+
+    /// Creates the scratch folder readable by this user only.
+    static func prepareScratch() throws {
+        try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratchDirectory.path)
     }
 
     // MARK: - Install
@@ -58,6 +85,7 @@ enum ClaudeStatusSidecar {
     static func install() throws {
         let fm = FileManager.default
         try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+        try prepareScratch()
         try fm.createDirectory(at: statusDirectory, withIntermediateDirectories: true)
 
         // Appends each event as one line. `tr` collapses any embedded newlines
@@ -65,7 +93,8 @@ enum ClaudeStatusSidecar {
         // dependency-free (no jq/python) — it runs on every tool call.
         let hookScript = """
         #!/bin/sh
-        d="${UDHA_STATUS_DIR:-/tmp/udha/status}"
+        umask 077
+        d="${UDHA_STATUS_DIR:-$HOME/.udha/runtime/status}"
         id="${UDHA_SESSION_ID:-}"
         [ -z "$id" ] && exit 0
         mkdir -p "$d"
@@ -79,7 +108,8 @@ enum ClaudeStatusSidecar {
         // temp + mv keeps the reader from ever seeing a half-written file.
         let statusLineScript = """
         #!/bin/sh
-        d="${UDHA_STATUS_DIR:-/tmp/udha/status}"
+        umask 077
+        d="${UDHA_STATUS_DIR:-$HOME/.udha/runtime/status}"
         id="${UDHA_SESSION_ID:-}"
         if [ -n "$id" ]; then
           mkdir -p "$d"
@@ -148,8 +178,11 @@ enum ClaudeStatusSidecar {
     /// previous run's events.
     static func reset(for id: UUID) {
         try? FileManager.default.createDirectory(at: statusDirectory, withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(at: eventsFile(for: id))
-        try? FileManager.default.removeItem(at: snapshotFile(for: id))
+        for folder in [statusDirectory, legacyStatusDirectory] {
+            for suffix in ["jsonl", "status.json"] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id.uuidString.lowercased()).\(suffix)"))
+            }
+        }
     }
 
     // MARK: - Events

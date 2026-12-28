@@ -7,23 +7,46 @@ struct InboxPane: View {
     let core: AppCore
     @Bindable var shell: UdhaShellModel
 
+    @State private var showAskInbox = false
     @State private var draft = ""
+    @State private var loadingHistory = false
     @State private var sending = false
     @State private var error = ""
 
     private var thread: SlackThread? {
-        guard let id = shell.selectedThreadID else { return core.slack.inbox.threads.first }
-        return core.slack.inbox.thread(id: id) ?? core.slack.inbox.threads.first
+        guard let id = shell.selectedThreadID else { return core.slack.inbox.conversations.first }
+        return core.slack.inbox.conversations.first(where: { $0.id == id }) ?? core.slack.inbox.conversations.first
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+            Toggle("Ask Inbox", isOn: $showAskInbox)
+                .toggleStyle(.button)
+                .padding(.horizontal, UdhaTheme.contentInset)
+            Spacer()
             if let thread {
+                Button("Open in Slack",systemImage:"arrow.up.right.square") {
+                    var destination = URLComponents(string:"https://app.slack.com/client")
+                    let allowed = CharacterSet.alphanumerics
+                    guard thread.workspaceID.unicodeScalars.allSatisfy(allowed.contains),
+                          thread.channelID.unicodeScalars.allSatisfy(allowed.contains) else {return}
+                    destination?.path = "/client/"+thread.workspaceID+"/"+thread.channelID
+                    if let url=destination?.url { NSWorkspace.shared.open(url) }
+                }.padding(.trailing,16)
+            }
+            }
+            if showAskInbox {
+                InboxView(conversation: thread, core: core)
+                    .id(thread?.id)
+                    .padding(.horizontal, UdhaTheme.contentInset)
+            } else if let thread {
                 detail(thread)
             } else {
                 empty
             }
         }
+        .onChange(of: thread?.id) { _, _ in draft = ""; error = "" }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -53,6 +76,19 @@ struct InboxPane: View {
                     Mono(thread.where_, size: 11.5)
                 }
                 Spacer(minLength: 12)
+                Button("Load recent messages") {
+                    loadingHistory = true
+                    error = ""
+                    Task {
+                        defer { loadingHistory = false }
+                        do {
+                            try await core.slack.loadHistory(thread)
+                            if self.thread?.id == thread.id && self.thread?.messages.isEmpty == true { error = "No recent messages in this channel." }
+                        } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
+                    }
+                }
+                .udhaButton(.ghost, height: 26)
+                .disabled(loadingHistory)
                 Button("Mark all read") { core.slack.inbox.markAllRead() }
                     .udhaButton(.ghost, height: 26)
                     .disabled(core.slack.inbox.unreadCount == 0)

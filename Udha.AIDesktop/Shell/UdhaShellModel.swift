@@ -1,12 +1,18 @@
 import SwiftUI
 import Observation
 
-/// The six things the sidebar can be showing.
+/// The sections available in the sidebar.
 enum UdhaSection: String, CaseIterable, Identifiable {
-    case sessions, meetings, agents, inbox, videos, machines, time, usage
+    case brain, memory, rules, workflow, tokenSaver, connections, sessions, meetings, agents, inbox, videos, machines, time, planner, usage
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .brain:    return "Brain"
+        case .memory: return "Memory"
+        case .rules: return "Rules"
+        case .tokenSaver: return "Token Saver"
+        case .workflow: return "Workflow"
+        case .connections: return "Connections"
         case .sessions: return "Sessions"
         case .meetings: return "Meetings"
         case .agents:   return "Agents"
@@ -14,6 +20,7 @@ enum UdhaSection: String, CaseIterable, Identifiable {
         case .videos:   return "Videos"
         case .machines: return "Machines"
         case .time:     return "Time"
+        case .planner:  return "Planner"
         case .usage:    return "Usage"
         }
     }
@@ -31,9 +38,14 @@ enum LiveMeetingTab: String, CaseIterable { case ask, transcript, items, diagram
 @Observable
 final class UdhaShellModel {
     // Navigation
+    var browsingArchive = false
+    var liveFolder = ""
     var section: UdhaSection = .sessions
     /// The Monday the Time section is showing.
     var selectedWeek: Date = TimeTracker.weekStart(containing: Date())
+    var plannerScope: PlannerScope = .day
+    var plannerAnchor: Date?
+    var plannerNotes = ""
     /// The Usage section: how many days back, and whose detail is open.
     var usageDays: Int = 30
     var selectedUsageUser: String?
@@ -150,6 +162,7 @@ final class UdhaShellModel {
 
     func openLive() {
         section = .meetings
+        browsingArchive = false
         showingLive = true
     }
 

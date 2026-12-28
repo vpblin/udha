@@ -43,7 +43,7 @@ struct FirstRunView: View {
     private var elevenLabsStep: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("ElevenLabs key").font(.headline)
-            Text("For meeting transcription, when not using a local Whisper server.")
+            Text("For video captions. Meetings are transcribed by Ollama on this Mac unless you change that in config.json.")
                 .font(.caption).foregroundStyle(.secondary)
             SecureField("sk_…", text: $elevenLabsKey)
                 .textFieldStyle(.roundedBorder)

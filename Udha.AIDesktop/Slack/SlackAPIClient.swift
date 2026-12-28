@@ -44,14 +44,34 @@ actor SlackAPIClient {
         return try await call("users.conversations", query: q)
     }
 
-    func conversationsHistory(channel: String, oldest: String?, limit: Int = 30) async throws -> SlackHistoryResponse {
+    func conversationsHistory(channel: String, oldest: String?, limit: Int = 30,
+                              cursor: String? = nil) async throws -> SlackHistoryResponse {
         var q: [String: String] = [
             "channel": channel,
             "limit": String(limit),
             "inclusive": "false",
         ]
         if let oldest { q["oldest"] = oldest }
+        if let cursor, !cursor.isEmpty { q["cursor"] = cursor }
         return try await call("conversations.history", query: q)
+    }
+
+    /// Every conversation of these types in the workspace, joined or not.
+    func conversationsList(types: [String], cursor: String?) async throws -> SlackConversationsListResponse {
+        var q: [String: String] = [
+            "types": types.joined(separator: ","),
+            "exclude_archived": "true",
+            "limit": "200",
+        ]
+        if let cursor, !cursor.isEmpty { q["cursor"] = cursor }
+        return try await call("conversations.list", query: q)
+    }
+
+    /// A thread's replies since `oldest` (Slack also returns the parent).
+    func conversationsReplies(channel: String, ts: String, oldest: String?) async throws -> SlackHistoryResponse {
+        var q: [String: String] = ["channel": channel, "ts": ts, "limit": "200"]
+        if let oldest { q["oldest"] = oldest }
+        return try await call("conversations.replies", query: q)
     }
 
     func usersInfo(user: String) async throws -> SlackUserInfoResponse {

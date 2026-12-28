@@ -7,7 +7,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var appCore: AppCore?
     private var overlayController: EdgeOverlayController?
 
+    /// Xcode starts the app as the host process for unit tests, and sets this
+    /// variable when it does.
+    static let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A test host does only what the tests need. A full start would be a
+        // second Udha beside the user's: Terminal windows reattached, a second
+        // phone bridge, Slack polled twice, and a Dock icon to quit by mistake.
+        if Self.isTestHost {
+            NSApp.setActivationPolicy(.prohibited)
+            Log.app.info("Running as a test host: no overlay, no services")
+            return
+        }
         NSApp.setActivationPolicy(.regular)
         let core = bootstrapCore()
         // Apply the saved appearance (light / dark / system) and accent before
@@ -330,7 +342,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// Unsaved rule edits live only in memory, so quitting asks first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let rules = appCore?.rules, !rules.unsaved.isEmpty else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "You have unsaved rule edits"
+        alert.informativeText = rules.unsaved.joined(separator: ", ")
+        alert.addButton(withTitle: "Go Back")
+        alert.addButton(withTitle: "Quit Without Saving").hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateNow }
+        revealMainWindow()
+        NotificationCenter.default.post(name: .udhaOpenSection, object: UdhaSection.rules)
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        // A test host started nothing, and must not save its config over the user's.
+        guard !Self.isTestHost else { return }
         appCore?.shutdown()
     }
 }

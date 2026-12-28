@@ -47,3 +47,6 @@ scripts/release/audit-private.txt
 
 # Stray saved web page, never part of the app
 b.html
+
+# Built by Udha Meet/build.sh
+Udha Meet/Udha Meet.app/

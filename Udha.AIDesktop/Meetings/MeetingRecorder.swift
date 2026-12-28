@@ -41,6 +41,7 @@ final class MeetingRecorder {
     private var micChunker: AudioChunker?
     private var systemChunker: AudioChunker?
     private var engine: TranscriptionEngine?
+    private var pendingSubmission: Task<Void, Never>?
     private var micWriter: MeetingAudioWriter?
     private var systemWriter: MeetingAudioWriter?
     private var jsonlWriter: TranscriptJSONLWriter?
@@ -108,9 +109,6 @@ final class MeetingRecorder {
 
         let jsonl = TranscriptJSONLWriter(meetingFolder: meetingFolder)
         jsonlWriter = jsonl
-        transcript.onAppend = { segments in
-            jsonl.append(segments)
-        }
 
         if cfg.keepAudioRecordings {
             let audioDir = meetingFolder.appendingPathComponent("audio", isDirectory: true)
@@ -122,25 +120,35 @@ final class MeetingRecorder {
         }
 
         let stt = ElevenLabsSTTClient(keychain: keychain, config: config)
-        let engine = TranscriptionEngine(stt: stt, config: config)
+        let engine = TranscriptionEngine(stt: stt, config: config, recoveryFolder: meetingFolder)
         self.engine = engine
         await engine.setOnSegments { [weak self] segments in
             self?.transcript.append(segments)
+            do {
+                try await jsonl.appendConfirmed(segments)
+                return true
+            } catch {
+                Log.meeting.error("Transcript save failed. Retaining any pending audio.")
+                return false
+            }
         }
         await engine.setOnHealthChange { [weak self] healthy in
             self?.sttHealthy = healthy
         }
 
         let micChunker = AudioChunker(source: .mic, config: cfg)
-        micChunker.onChunk = { chunk in
-            Task { await engine.submit(chunk) }
-        }
-        self.micChunker = micChunker
-
         let systemChunker = AudioChunker(source: .system, config: cfg)
-        systemChunker.onChunk = { chunk in
-            Task { await engine.submit(chunk) }
+        let submit: (AudioChunk) -> Void = { [weak self] chunk in
+            guard let self else { return }
+            let previous = self.pendingSubmission
+            self.pendingSubmission = Task {
+                await previous?.value
+                await engine.submit(chunk)
+            }
         }
+        micChunker.onChunk = submit
+        systemChunker.onChunk = submit
+        self.micChunker = micChunker
         self.systemChunker = systemChunker
 
         micNeedsAnchor = true
@@ -211,6 +219,10 @@ final class MeetingRecorder {
         systemChunker?.flush()
         // Best effort: give queued chunks a chance to transcribe. Untranscribed
         // audio still survives in the .m4a archive.
+        // flush() schedules submissions for both streams. Wait until the last
+        // one has entered the queue before asking the worker to drain it.
+        await pendingSubmission?.value
+        pendingSubmission = nil
         await engine?.drain(timeout: 45)
         await engine?.reset()
         closeWriters()
